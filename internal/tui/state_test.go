@@ -512,3 +512,50 @@ func TestLongProxyHeaderCannotLockSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestLongDirectoryErrorRemainsEditableAndKeepsFullLog(t *testing.T) {
+	for _, size := range [][2]int{{80, 20}, {80, 24}, {96, 28}} {
+		m := readyTestModel(t).openGameDirScreen()
+		next, _ := m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+		m = next.(Model)
+		path := "/games/" + strings.Repeat("路径", 180)
+		m.dirInput.SetValue(path)
+		// Linux 的 ENAMETOOLONG 会返回包含原路径的完整错误，其他平台也可能返回长诊断。
+		summary := "无法访问该路径: stat " + path + ": file name too long"
+		next, _ = m.Update(dirValidationMsg{generation: m.dirGeneration, result: gamedir.Result{Kind: gamedir.KindInvalid, Summary: summary}, confirm: true})
+		m = next.(Model)
+		if view := m.View(); m.windowTooSmall() || lipgloss.Width(view) > size[0] || lipgloss.Height(view) > size[1] || !strings.Contains(view, "file name too long") {
+			t.Fatalf("long validation error blocked correction at %v:\n%s", size, view)
+		}
+		if m.logs[len(m.logs)-1].Message != summary {
+			t.Fatal("display abbreviation discarded full diagnostic")
+		}
+		before := m.dirInput.Value()
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+		m = next.(Model)
+		if m.dirInput.Value() == before || !m.dirPending {
+			t.Fatal("cannot edit and revalidate invalid path")
+		}
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		if next.(Model).screen != ScreenDashboard {
+			t.Fatal("cannot leave directory editor after error")
+		}
+	}
+}
+
+func TestCandidateNavigationStartsAtBoundaryWithoutSelection(t *testing.T) {
+	for _, tc := range []struct {
+		key  tea.KeyType
+		want string
+	}{{tea.KeyUp, "three"}, {tea.KeyDown, "one"}, {tea.KeyTab, "one"}} {
+		m := readyTestModel(t).openGameDirScreen()
+		m.dirCandidates = []string{"one", "two", "three"}
+		m.dirInput.SetValue("typed-path")
+		m.dirCursor = -1
+		next, cmd := m.Update(tea.KeyMsg{Type: tc.key})
+		m = next.(Model)
+		if m.dirInput.Value() != tc.want || cmd == nil || !m.dirPending {
+			t.Fatalf("key %v from no selection chose %q, want %q", tc.key, m.dirInput.Value(), tc.want)
+		}
+	}
+}

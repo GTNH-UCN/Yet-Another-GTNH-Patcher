@@ -234,7 +234,9 @@ func (m Model) renderGameDirWizard(width int) string {
 		lines = append(lines, m.styles.WarnText.Render("↪ "+v.Summary))
 		lines = append(lines, m.styles.Value.Render("  推荐按 [Tab] 切换至: "+truncateMiddle(v.Suggestions[0], inner-22)))
 	default:
-		lines = append(lines, m.styles.ErrorText.Render("✗ "+v.Summary))
+		// 文件系统错误可能包含整条长路径；保留原因首尾，避免错误本身锁住输入。
+		summary := strings.ReplaceAll(v.Summary, "\n", " ")
+		lines = append(lines, m.styles.ErrorText.Render("✗ "+truncateMiddle(summary, inner-4)))
 	}
 
 	hint := "Enter 确认 · Tab/↑/↓ 选择候选"

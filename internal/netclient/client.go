@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -298,8 +299,8 @@ func fetchLatestReleaseViaWeb(ctx context.Context, baseClient *http.Client, repo
 	}, nil
 }
 
-func parseExpandedAssetsHTML(html string) []ReleaseAsset {
-	rows := reExpandedRow.FindAllStringSubmatch(html, -1)
+func parseExpandedAssetsHTML(document string) []ReleaseAsset {
+	rows := reExpandedRow.FindAllStringSubmatch(document, -1)
 	var assets []ReleaseAsset
 	for _, row := range rows {
 		block := row[1]
@@ -307,7 +308,8 @@ func parseExpandedAssetsHTML(html string) []ReleaseAsset {
 		if len(hrefMatch) < 2 {
 			continue
 		}
-		href := hrefMatch[1]
+		// href 属于 HTML 属性；先还原实体，再处理 URL 自身的百分号编码。
+		href := html.UnescapeString(hrefMatch[1])
 		nameEncoded := path.Base(href)
 		name, err := url.PathUnescape(nameEncoded)
 		if err != nil || name == "" {

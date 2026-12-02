@@ -230,3 +230,36 @@ func TestAssetBrowserCandidateBeforeAPI(t *testing.T) {
 		mu.Unlock()
 	}
 }
+
+func TestWebReleaseDecodesHTMLAttributeEntitiesOnce(t *testing.T) {
+	for _, tc := range []struct{ name, tag, href, wantURL, wantName string }{
+		{"literal ampersand", "release&fix", "/owner/repo/releases/download/release&amp;fix/archive.zip", "https://github.com/owner/repo/releases/download/release&fix/archive.zip", "archive.zip"},
+		{"percent encoded ampersand", "release&fix", "/owner/repo/releases/download/release%26fix/archive.zip", "https://github.com/owner/repo/releases/download/release%26fix/archive.zip", "archive.zip"},
+		{"literal entity text", "release&amp;fix", "/owner/repo/releases/download/release&amp;amp;fix/archive.zip", "https://github.com/owner/repo/releases/download/release&amp;fix/archive.zip", "archive.zip"},
+		{"asset filename entity", "v1", "/owner/repo/releases/download/v1/archive&amp;config.zip", "https://github.com/owner/repo/releases/download/v1/archive&config.zip", "archive&config.zip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: protocolTransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host == "api.github.com" {
+					return protocolResponse(req, 403, ""), nil
+				}
+				if req.Method == http.MethodHead {
+					resp := protocolResponse(req, 302, "")
+					resp.Header.Set("Location", (&url.URL{Scheme: "https", Host: "github.com", Path: "/owner/repo/releases/tag/" + tc.tag}).String())
+					return resp, nil
+				}
+				if req.URL.Path != "/owner/repo/releases/expanded_assets/"+tc.tag || req.URL.RawQuery != "" {
+					t.Fatalf("tag changed before asset lookup: %s", req.URL)
+				}
+				return protocolResponse(req, 200, `<li class="Box-row"><a href="`+tc.href+`">archive</a></li>`), nil
+			})}
+			release, err := FetchLatestRelease(context.Background(), client, "owner/repo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if release.TagName != tc.tag || len(release.Assets) != 1 || release.Assets[0].BrowserDownloadURL != tc.wantURL || release.Assets[0].Name != tc.wantName {
+				t.Fatalf("HTML/URL escaping mixed: %+v", release)
+			}
+		})
+	}
+}

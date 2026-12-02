@@ -108,15 +108,6 @@ func Validate(rawPath string) Result {
 			Summary:     "指定路径是一个文件而非文件夹，请指定到 .minecraft 目录",
 		}
 	}
-	root, err := filepath.EvalSymlinks(clean)
-	if err != nil {
-		return Result{CleanedPath: clean, Kind: KindInvalid, Summary: fmt.Sprintf("无法解析实例目录: %v", err)}
-	}
-	for _, rel := range []string{"mods", "config", "scripts", "resources", "resourcepacks", "shaderpacks"} {
-		if _, err := ResolveTarget(root, rel, true); err != nil {
-			return Result{CleanedPath: clean, Kind: KindInvalid, Summary: err.Error()}
-		}
-	}
 
 	// 1. 先探测是否存在内层隔离实例（例如选到了 Prism 实例外层目录，或选到了开启版本隔离的外层 .minecraft）
 	innerSuggestions := findInnerInstances(clean)
@@ -150,6 +141,17 @@ func Validate(rawPath string) Result {
 					Suggestions: innerSuggestions,
 				}
 			}
+		}
+	}
+
+	// 外层目录只提供定位建议；只有准备把当前目录作为目标时才检查其链接边界。
+	root, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return Result{CleanedPath: clean, Kind: KindInvalid, Summary: fmt.Sprintf("无法解析实例目录: %v", err)}
+	}
+	for _, rel := range []string{"mods", "config", "scripts", "resources", "resourcepacks", "shaderpacks"} {
+		if _, err := ResolveTarget(root, rel, true); err != nil {
+			return Result{CleanedPath: clean, Kind: KindInvalid, Summary: err.Error()}
 		}
 	}
 

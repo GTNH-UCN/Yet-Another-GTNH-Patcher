@@ -60,3 +60,27 @@ func TestValidateRejectsExternalModsLink(t *testing.T) {
 		t.Fatalf("external mods directory accepted: %+v", got)
 	}
 }
+
+func TestOuterLinkedResourcesDoNotHideValidInnerInstance(t *testing.T) {
+	outer := filepath.Join(t.TempDir(), ".minecraft")
+	inner := filepath.Join(outer, "versions", "GTNH-2.8.0")
+	mustMkdirAll(t, filepath.Join(inner, "config", "GregTech"))
+	mustMkdirAll(t, filepath.Join(inner, "mods"))
+	if err := os.Symlink(t.TempDir(), filepath.Join(outer, "resourcepacks")); err != nil {
+		t.Skipf("symbolic links unavailable: %v", err)
+	}
+	got := Validate(outer)
+	if got.Valid || got.Kind != KindLauncherOuter || len(got.Suggestions) != 1 || got.Suggestions[0] != inner {
+		t.Fatalf("outer must suggest its independent child without allowing the outer target: %+v", got)
+	}
+	child := Validate(got.Suggestions[0])
+	if !child.Valid || child.Kind != KindGTNHVerified {
+		t.Fatalf("independent inner instance rejected: %+v", child)
+	}
+	// 当前目录成为实际实例后，仍须拒绝相同的越界资源链接。
+	mustMkdirAll(t, filepath.Join(outer, "config", "GregTech"))
+	mustMkdirAll(t, filepath.Join(outer, "mods"))
+	if selected := Validate(outer); selected.Valid || selected.Kind != KindInvalid {
+		t.Fatalf("actual instance external link was accepted: %+v", selected)
+	}
+}

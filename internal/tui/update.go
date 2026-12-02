@@ -405,7 +405,14 @@ func (m Model) updateGameDirScreen(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if msg.String() == "up" {
 				delta = -1
 			}
-			m.dirCursor = (m.dirCursor + delta + len(m.dirCandidates)) % len(m.dirCandidates)
+			if m.dirCursor < 0 {
+				m.dirCursor = 0
+				if delta < 0 {
+					m.dirCursor = len(m.dirCandidates) - 1
+				}
+			} else {
+				m.dirCursor = (m.dirCursor + delta + len(m.dirCandidates)) % len(m.dirCandidates)
+			}
 			m.dirInput.SetValue(m.dirCandidates[m.dirCursor])
 			m.dirInput.CursorEnd()
 			cmd := m.scheduleDirectory(false, 0)

@@ -110,7 +110,7 @@ func TestCheckRemoteRejectsInvalidManifest(t *testing.T) {
 }
 
 func TestCheckRemoteUnpublished(t *testing.T) {
-	for _, apiStatus := range []int{http.StatusNotFound, http.StatusTooManyRequests} {
+	for _, apiStatus := range []int{http.StatusNotFound, http.StatusForbidden, http.StatusTooManyRequests} {
 		t.Run(fmt.Sprint(apiStatus), func(t *testing.T) {
 			var calls int
 			client := &http.Client{Transport: updateRoundTripper(func(req *http.Request) (*http.Response, error) {
@@ -162,5 +162,31 @@ func TestCheckRemoteCancellationAfterRaw404IsNotUnpublished(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("canceled check must not start API fallback, calls=%d", calls)
+	}
+}
+
+func TestCheckRemote404DoesNotHideOtherEndpointFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		rawStatus, apiStatus int
+		rawBody, apiBody     string
+	}{
+		{"raw missing API malformed", 404, 200, "missing", "{broken"},
+		{"raw missing API failure", 404, 500, "missing", "unavailable"},
+		{"raw failure API missing", 503, 404, "unavailable", "missing"},
+		{"raw malformed API missing", 200, 404, "{broken", "missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: updateRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host == "raw.githubusercontent.com" {
+					return updateResponse(tc.rawStatus, tc.rawBody), nil
+				}
+				return updateResponse(tc.apiStatus, tc.apiBody), nil
+			})}
+			res, err := CheckRemote(context.Background(), client, "owner/repo", "main")
+			if err == nil || res.Unpublished {
+				t.Fatalf("endpoint failure reported as absent: result=%+v error=%v", res, err)
+			}
+		})
 	}
 }

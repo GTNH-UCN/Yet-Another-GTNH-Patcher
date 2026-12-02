@@ -322,6 +322,10 @@ func CheckRemote(ctx context.Context, client *http.Client, repo, branch string) 
 	if err := ctx.Err(); err != nil {
 		return CheckResult{}, err
 	}
+	// 一次 404 不能抹掉另一端点的解析或服务错误；上面已单独处理限流兼容。
+	if lastErr != nil {
+		return CheckResult{}, lastErr
+	}
 	if sawNotFound {
 		return CheckResult{
 			CurrentVersion: Version,
@@ -329,10 +333,7 @@ func CheckRemote(ctx context.Context, client *http.Client, repo, branch string) 
 			Unpublished:    true,
 		}, nil
 	}
-	if lastErr == nil {
-		lastErr = errors.New("无法获取远端版本清单")
-	}
-	return CheckResult{}, lastErr
+	return CheckResult{}, errors.New("无法获取远端版本清单")
 }
 
 func fetchBytes(ctx context.Context, client *http.Client, url, accept string) ([]byte, int, error) {
