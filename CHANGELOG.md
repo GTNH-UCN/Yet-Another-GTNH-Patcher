@@ -7,6 +7,7 @@
 ## [0.2.0] - 2026-12-02
 
 ### Added
+- 补充四平台下载、配置与实例状态位置、故障排查和发布维护指南；Release 页面从当前版本 Changelog 生成说明。
 - 支持 Release 完整清单与逐文件附件，仅下载缺失或变化的补丁文件，并检测同一版本下的本地损坏。
 - 默认接入 `GTNH-UCN/GTNH2026-Patch` 补丁仓库。
 - 为指定的 24 个手动安装附属 Mod 增加接管确认页，展示命中清单、支持滚动及取消，受管版本同步成功后才删除确认过的旧文件。
@@ -24,7 +25,7 @@
 
 ### Added
 - 基于 Go + Charmbracelet (`Bubble Tea` / `Lip Gloss` / `Bubbles`) 完全重写全屏交互式 TUI 客户端，单文件零外部运行时依赖（移除旧版内嵌 `aria2c.exe` / `7zr.exe` 方案），支持 Windows 与 Linux。
-- 默认读取系统代理（Windows 注册表 `Internet Settings` 及跨平台 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 环境变量），顶栏实时展示代理连接与延迟；**未使用代理（直连模式）时以醒目红色高亮警示**。
+- 默认读取系统代理（Windows 注册表 `Internet Settings` 及跨平台 `HTTPS_PROXY`/`HTTP_PROXY` 环境变量），顶栏实时展示代理连接与延迟；**未使用代理（直连模式）时以醒目红色高亮警示**。
 - 启动自动检测仓库在线 `version.json`，支持**最新版本号 (`latest_version`) / 提示升级版本号 (`prompt_version`) / 强制升级版本号 (`force_version`)** 三级客户端版本管控。
 - 智能识别并校验 GTNH `.minecraft` 目录，兼容 Prism/MultiMC 实例与 PCL2/HMCL 开启版本隔离的场景（选到外层 `.minecraft` 时自动探测并支持一键切换到内层隔离版本目录）。
 - 原生多线程 `HTTP Range` 并发分片下载器（默认 8 线程，支持 1~32 线程可调、单分片失败独立重试与 SHA-256 完整性校验），并内置 GitHub API 匿名限流时的免配额 Web 解析回退通道。

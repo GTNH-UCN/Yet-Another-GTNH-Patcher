@@ -64,6 +64,32 @@ jobs:
           go vet ./...
           go test -v -race ./...
 
+      - name: Prepare release notes from Changelog
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+
+          version = os.environ["RELEASE_VERSION"]
+          notes = []
+          collecting = False
+          for line in Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines():
+              heading = re.match(r"^## \[([^\]]+)\]", line)
+              if heading:
+                  if collecting:
+                      break
+                  collecting = heading.group(1) == version
+              if collecting:
+                  notes.append(line)
+          if not notes or not any(line.startswith("- ") for line in notes):
+              raise SystemExit(f"CHANGELOG.md 缺少 {version} 的更新内容")
+          Path("dist").mkdir(exist_ok=True)
+          Path("dist/RELEASE_NOTES.md").write_text("\n".join(notes).strip() + "\n", encoding="utf-8")
+          PY
+
       - name: Build multi-platform artifacts
         run: |
           mkdir -p dist
@@ -124,7 +150,8 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: Yet-Another-GTNH-Patcher ${{ steps.meta.outputs.tag }}
-          generate_release_notes: true
+          body_path: dist/RELEASE_NOTES.md
+          fail_on_unmatched_files: true
           files: |
             dist/yagp-windows-amd64.exe
             dist/yagp-windows-arm64.exe

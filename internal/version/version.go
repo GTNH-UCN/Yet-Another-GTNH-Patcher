@@ -197,6 +197,7 @@ func Evaluate(currentRaw string, m RemoteManifest) (CheckResult, error) {
 
 // CheckRemote 从 GitHub 仓库拉取 version.json 并评估升级状态。
 // 优先访问免配额的 raw.githubusercontent.com，失败时回退至 GitHub REST API Raw 模式。
+// 仅返回升级策略与下载页面地址，不下载或替换当前可执行文件；取消时返回上下文错误。
 func CheckRemote(ctx context.Context, client *http.Client, repo, branch string) (CheckResult, error) {
 	if strings.TrimSpace(branch) == "" {
 		branch = "main"

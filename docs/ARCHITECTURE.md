@@ -18,7 +18,7 @@ flowchart TD
     TUI --> Proxy["internal/proxy (Windows 注册表 / 环境变量 / 手动代理检测)"]
     TUI --> GameDir["internal/gamedir (.minecraft 与版本隔离目录智能校验)"]
     TUI --> Patcher["internal/patcher (汉化包覆盖与 __yagp__ 增量同步引擎)"]
-    Ver --> Net["internal/netclient (多线程 Range 下载与免配额 Web 回退)"]
+    TUI --> Net["internal/netclient (多线程 Range 下载与免配额 Web 回退)"]
     Patcher --> Net
     Net --> Proxy
 ```
@@ -31,10 +31,35 @@ flowchart TD
 | `internal/proxy` | Windows `HKCU\...\Internet Settings` 注册表代理与 `ProxyOverride` 绕过规则解析、跨平台环境变量代理解析、凭据脱敏展示 |
 | `internal/netclient` | 高并发 HTTP 连接池、GitHub Release 查询（REST API + 共享节点 403 限流时自动切换 Web `expanded_assets` 免配额解析）、多线程动态分片 `Range` 下载、单分片重试回滚与 SHA-256 校验 |
 | `internal/gamedir` | 校验标准 `.minecraft`、Prism/MultiMC 实例与 PCL2/HMCL 版本隔离目录；选到外层启动器目录时自动给出内层实例一键跳转建议 |
-| `internal/patcher` | 纯 Go `.7z`/`.zip` 解压、根目录说明文件过滤、`.yagp-state.json` 本地状态锁及 `mods/*__yagp__.jar` 后缀受管模组增量同步、旧前缀迁移及手动安装模组确认接管 |
+| `internal/patcher` | 纯 Go `.7z`/`.zip` 解压、根目录说明文件过滤、`.yagp-state.json` 实例版本记录及 `mods/*__yagp__.jar` 后缀受管模组增量同步、旧前缀迁移及手动安装模组确认接管 |
 | `internal/tui` | 基于 `Bubble Tea` + `Lip Gloss` 的响应式全屏界面（主控台、目录向导、设置页、升级弹窗与强制升级拦截页） |
 
 ## 3. 多线程下载与限流容错机制
 
 1. **GitHub 共享代理防限流**：国内玩家常用的共享代理出口极易耗尽 `api.github.com` 匿名 `60 次/小时` 配额（返回 `HTTP 403`）。`netclient.FetchLatestRelease` 在遇到 `403/429` 时会自动回退请求 `github.com/<owner>/<repo>/releases/latest` 的 `302 Location` 与 `expanded_assets/<tag>` 页面，零 API 配额消耗即可拿到最新 `TagName`、下载直链与官方 `sha256` 摘要。
-2. **单次探测 + 动态分片工作队列**：`DownloadAsset` 首先发送 `Range: bytes=0-0` 跟随重定向拿到最终 CDN 签名直链与 `Content-Range` 总长度；随后由 `N` 个并发协程（默认 8 线程）从分片队列中竞争拉取 `[start, end]` 数据块并通过 `os.File.WriteAt` 无锁并行落盘；任意单分片超时或错误可独立重试 3 次并精确回滚进度计数，全部完成后统一校验整包 SHA-256 并原子重命名替换目标文件。
+2. **探测与分片工作队列**：多线程模式先发送 `Range: bytes=0-0`，跟随重定向拿到 CDN 地址与总长度。支持 Range 且文件足够大时，由多个协程（默认最多 8 个）下载不重叠分片并通过 `os.File.WriteAt` 写入；分片失败可重试并回滚进度计数。服务器忽略 Range 时复用完整响应，小文件使用单流；Release 的空文件直接完整 GET，避免首字节探测返回 HTTP 416。存在预期摘要时，校验通过后才重命名替换下载目标。
+
+`internal/version` 接收调用方创建的 `http.Client`，直接请求 Raw/API 端点；它不依赖下载器，也不替换客户端可执行文件。
+
+## 4. Release 增量同步顺序
+
+1. 查询最新 Release，优先读取并校验完整 `manifest.json`。已存在清单但读取或验证失败时，返回“清单不可用”，不绕过清单转用整包或分支。
+2. 以完整快照校验路径、Windows 文件名、SHA-256、大小及下载地址，核对已确认手动 Mod 的唯一受管替代包。
+3. 比较本地内容，仅将缺失或变化的文件下载到实例内的 `.yagp-modpatch-*` 临时目录。所有变化项校验完成后才进入安装阶段。
+4. 逐个替换文件，随后删除已确认的旧手动 Mod、过期后缀 Mod 及历史前缀 Mod，最后保存 `.yagp-state.json`。
+
+SHA-256 和大小均一致的文件不下载。版本记录相同也会检查本地内容，能发现缺失或损坏；清单中的 `config/` 文件以远端为准覆盖，不合并玩家配置。
+
+分支模式固定一次提交，用 Git Blob SHA-1 核对内容，也先暂存全部变化项。旧 Release 整包模式与汉化安装在下载完整包后逐项解压覆盖；其失败保护边界与清单模式不同。
+
+## 5. 状态、取消与所有权
+
+- 用户配置记录实例路径、代理与线程等偏好；实例状态记录该目录的汉化和补丁版本，路径见[使用指南](USAGE.md)。两者不保存文件备份。
+- 状态写入先生成同目录临时文件，再重命名替换。`.yagp-state.json` 不提供实例锁；同一实例应只由一个更新进程操作。
+- 网络下载失败、摘要不符或清单安装前取消时，不进入该清单的文件替换与清理。安装、解压、删除或状态保存阶段失败/取消时，可能保留部分已完成操作，不提供整个实例的事务回滚。
+- TUI 的后台任务持有独立上下文与进度通道；进度消息允许丢弃以避免阻塞下载，完成消息由单独通道传回。界面退出通过取消函数中断任务，但不能撤销已完成的文件操作。
+
+## 6. 维护入口
+
+- [远端协议](PATCH_SPEC.md)：客户端升级策略、完整补丁清单、命名和接管规则。
+- [发布指南](RELEASING.md)：版本文件、Changelog、标签、产物和发布验收。

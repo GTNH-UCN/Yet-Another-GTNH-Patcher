@@ -22,7 +22,8 @@ import (
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/version"
 )
 
-// PatchManifest 定义远端 Mod/Config 仓库可选提供的增量清单（manifest.json）。
+// PatchManifest 描述一个版本的完整文件快照，不能只列发生变化的文件。
+// Release 从 manifest.json 读取；分支模式从固定提交的 Git Tree 构造同一结构。
 type PatchManifest struct {
 	Version string              `json:"version"`
 	Files   []PatchManifestFile `json:"files"`
@@ -30,11 +31,11 @@ type PatchManifest struct {
 
 // PatchManifestFile 描述增量清单中的单个受管文件（mods/*__yagp__.jar 或 config/...）。
 type PatchManifestFile struct {
-	Path   string `json:"path"`             // 相对 .minecraft 的路径，如 "mods/foo-1.2__yagp__.jar" 或 "config/xxx.cfg"
-	SHA256 string `json:"sha256,omitempty"` // 期望文件内容 SHA-256
-	GitSHA string `json:"git_sha,omitempty"`
-	Size   int64  `json:"size,omitempty"`
-	URL    string `json:"url"` // 文件下载 URL
+	Path   string `json:"path"`              // 相对 .minecraft 的路径，如 "mods/foo-1.2__yagp__.jar" 或 "config/xxx.cfg"
+	SHA256 string `json:"sha256,omitempty"`  // Release 必填的内容摘要；分支模式使用 GitSHA
+	GitSHA string `json:"git_sha,omitempty"` // Git Blob SHA-1，包含 Git 对象头，不是文件裸内容的 SHA-1
+	Size   int64  `json:"size,omitempty"`    // 文件字节数；Release 必须准确声明，0 仅表示空内容
+	URL    string `json:"url"`               // 文件下载 URL
 }
 
 // ModPatchMode 表示识别到的远端补丁分发方式。
@@ -95,6 +96,7 @@ func CheckModPatch(ctx context.Context, client *http.Client, repo, gameDir strin
 					}
 					err = validateReleaseManifest(m)
 				}
+				// 已提供清单的 Release 以清单为准，失败时不能绕过验证去下载整包或分支。
 				if err != nil {
 					res.StatusNote = "Release 增量清单不可用: " + err.Error()
 					return res
@@ -143,6 +145,9 @@ func CheckModPatch(ctx context.Context, client *http.Client, repo, gameDir strin
 //   - 对 mods/ 与 config/ 等文件基于文件名与哈希（SHA-256 / Git Blob SHA-1）进行比对，不一致或缺失时优先拉取远端覆盖；
 //   - 对本地 mods/*__yagp__.jar 后缀文件执行精确对齐，并迁移历史前缀命名；
 //   - approvedLegacyNames 仅允许接管本次向用户展示并确认的旧文件，替代文件同步成功后才删除。
+//
+// 清单/分支模式在全部下载校验完成后才安装；安装、删除或保存状态失败时可能已有部分变更。
+// 调用方必须串行操作同一实例；此函数不提供跨进程锁或整个实例的事务回滚。
 func SyncModPatch(
 	ctx context.Context,
 	proxyState proxy.State,
@@ -285,6 +290,8 @@ func ReconcileManagedMods(ctx context.Context, gameDir string, remoteManagedName
 	return removed, nil
 }
 
+// syncFromManifest 先比对本地文件，再统一暂存变化项，最后逐个安装。
+// verifySize 用于 Release 的严格大小契约；Git Tree 的完整性由 Git Blob SHA-1 校验。
 func syncFromManifest(
 	ctx context.Context,
 	proxyState proxy.State,
@@ -416,6 +423,7 @@ func syncFromManifest(
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
+		// 所有下载已校验，但安装不构成事务；此前完成的文件替换不会回滚。
 		if err := os.MkdirAll(filepath.Dir(task.targetPath), 0o755); err != nil {
 			return stats, err
 		}

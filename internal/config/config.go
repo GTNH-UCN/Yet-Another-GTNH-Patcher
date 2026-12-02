@@ -86,7 +86,7 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-// Save 以原子写方式将配置持久化为可读缩进的 UTF-8 JSON。
+// Save 先写入同目录临时文件，再重命名替换偏好配置，内容为可读缩进的 UTF-8 JSON。
 func (c *Config) Save(path string) error {
 	c.Normalize()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

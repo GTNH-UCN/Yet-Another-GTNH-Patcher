@@ -9,6 +9,7 @@ import (
 )
 
 const (
+	// StateFileName 是实例内的版本记录文件，与用户偏好配置分开存放。
 	StateFileName = ".yagp-state.json"
 	// ManagedSuffix 是受管 jar 的固定结尾，__yagp__ 位于原 .jar 扩展名前。
 	ManagedSuffix = "__yagp__.jar"
@@ -17,6 +18,7 @@ const (
 )
 
 // InstanceState 保存在具体 .minecraft（或隔离实例）目录下，记录该整合包已应用的补丁版本快照。
+// 它不是文件备份或实例锁；Release 同步仍须核对本地文件内容，不能只信任版本记录。
 type InstanceState struct {
 	TranslationTag       string    `json:"translation_tag,omitempty"`
 	TranslationAsset     string    `json:"translation_asset,omitempty"`
@@ -46,7 +48,8 @@ func LoadState(gameDir string) (InstanceState, error) {
 	return st, nil
 }
 
-// SaveState 原子写入目标游戏目录下的 .yagp-state.json。
+// SaveState 先写入同目录临时文件，再重命名替换 .yagp-state.json。
+// 调用方负责串行写入同一实例；保存状态不回滚此前已应用的补丁文件。
 func SaveState(gameDir string, st InstanceState) error {
 	p := filepath.Join(gameDir, StateFileName)
 	data, err := json.MarshalIndent(st, "", "  ")
