@@ -1,0 +1,2 @@
+# 生成器附件携带固定摘要，检出时必须保留原始字节。
+/internal/patcher/testdata/release/*.bin -text

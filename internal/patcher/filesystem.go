@@ -284,6 +284,12 @@ func (r *instanceRoot) checkRemovalDependency(rel string, removals map[string]st
 		if !filepath.IsAbs(target) {
 			target = filepath.Join(r.path, filepath.Dir(current), target)
 		}
+		// 先规整父目录的链接及 Windows 短路径别名；保留最终链接项，才能识别删除依赖。
+		parent, err := filepath.EvalSymlinks(filepath.Dir(target))
+		if err != nil {
+			return err
+		}
+		target = filepath.Join(parent, filepath.Base(target))
 		relative, err := filepath.Rel(r.path, target)
 		if err != nil {
 			return err

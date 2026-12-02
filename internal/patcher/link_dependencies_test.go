@@ -24,18 +24,18 @@ func createInstanceLink(t *testing.T, dir, rel, target string) {
 }
 
 func TestConfirmedLegacyAcceptsIndependentInternalReplacementLink(t *testing.T) {
-	for _, absolute := range []bool{false, true} {
-		name := "relative"
-		if absolute {
-			name = "absolute"
-		}
+	for _, name := range []string{"relative", "absolute", "absolute-parent-alias"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			writePatchTestFile(t, dir, "mods/ysmu-3.1.jar", "manual")
 			writePatchTestFile(t, dir, "shared/managed.jar", "managed")
 			target := "../shared/managed.jar"
-			if absolute {
+			if name == "absolute" {
 				target = filepath.Join(dir, "shared/managed.jar")
+			} else if name == "absolute-parent-alias" {
+				aliasDir := t.TempDir()
+				createInstanceLink(t, aliasDir, "shared", filepath.Join(dir, "shared"))
+				target = filepath.Join(aliasDir, "shared", "managed.jar")
 			}
 			createInstanceLink(t, dir, "mods/ysmu-4.0__yagp__.jar", target)
 			// 清理另一个指向共享目标的旧链接应只移除该链接，不影响保留文件。
@@ -69,7 +69,7 @@ func TestConfirmedLegacyAcceptsIndependentInternalReplacementLink(t *testing.T) 
 }
 
 func TestPreparedRejectsRetainedLinkDependingOnDeletion(t *testing.T) {
-	for _, kind := range []string{"managed-target", "managed-link-chain", "unmanaged-link-chain", "legacy-target", "legacy-link-chain"} {
+	for _, kind := range []string{"managed-target", "managed-link-chain", "managed-parent-alias", "unmanaged-link-chain", "legacy-target", "legacy-link-chain"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
 			writePatchTestFile(t, dir, "shared/managed.jar", "managed")
@@ -79,12 +79,17 @@ func TestPreparedRejectsRetainedLinkDependingOnDeletion(t *testing.T) {
 				removed = "ysmu-3.1.jar"
 				kept = "ysmu-4.0__yagp__.jar"
 			}
-			if kind == "managed-link-chain" {
+			if kind == "managed-link-chain" || kind == "managed-parent-alias" {
 				createInstanceLink(t, dir, "mods/"+removed, "../shared/managed.jar")
 			} else {
 				writePatchTestFile(t, dir, "mods/"+removed, "managed")
 			}
 			target := removed
+			if kind == "managed-parent-alias" {
+				aliasDir := t.TempDir()
+				createInstanceLink(t, aliasDir, "mods", filepath.Join(dir, "mods"))
+				target = filepath.Join(aliasDir, "mods", removed)
+			}
 			if kind == "unmanaged-link-chain" || kind == "legacy-link-chain" {
 				createInstanceLink(t, dir, "mods/intermediate.jar", removed)
 				target = "intermediate.jar"
