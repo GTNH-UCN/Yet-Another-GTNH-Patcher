@@ -60,158 +60,245 @@ var knownMCRootEntries = map[string]struct{}{
 type archiveEntry struct {
 	relPath string
 	isDir   bool
+	skipped bool
 	open    func() (io.ReadCloser, error)
 }
 
-// ExtractArchive 自动识别 .7z 或 .zip 格式并安全解压覆盖至 destDir。
+// ExtractArchive 校验归档目录后解压；每个文件替换失败时保留该文件原内容。
 func ExtractArchive(ctx context.Context, archivePath, destDir string, opts ExtractOptions) (SyncStats, error) {
+	entries, closer, err := readArchiveEntries(archivePath)
+	if err != nil {
+		return SyncStats{}, err
+	}
+	defer closer.Close()
+	entries, err = prepareArchiveEntries(entries, opts, false)
+	if err != nil {
+		return SyncStats{}, err
+	}
+	if err = os.MkdirAll(destDir, 0755); err != nil {
+		return SyncStats{}, err
+	}
+	root, err := openInstanceRoot(destDir)
+	if err != nil {
+		return SyncStats{}, err
+	}
+	defer root.root.Close()
+	if err = preflightArchiveTargets(ctx, root, entries, opts.IncrementalHash); err != nil {
+		return SyncStats{}, err
+	}
+	return applyPreparedArchiveEntries(ctx, root, entries, opts)
+}
+
+// readArchiveEntries 保持归档句柄打开，调用方必须关闭返回的资源。
+func readArchiveEntries(archivePath string) ([]archiveEntry, io.Closer, error) {
 	lower := strings.ToLower(archivePath)
-	switch {
-	case strings.HasSuffix(lower, ".7z"):
-		return extract7z(ctx, archivePath, destDir, opts)
-	case strings.HasSuffix(lower, ".zip"):
-		return extractZip(ctx, archivePath, destDir, opts)
-	default:
-		// 按文件魔数探测
+	if !strings.HasSuffix(lower, ".7z") && !strings.HasSuffix(lower, ".zip") {
+		f, err := os.Open(archivePath)
+		if err != nil {
+			return nil, nil, err
+		}
 		magic := make([]byte, 6)
-		if f, err := os.Open(archivePath); err == nil {
-			_, _ = io.ReadFull(f, magic)
-			_ = f.Close()
-		}
+		_, _ = io.ReadFull(f, magic)
+		f.Close()
 		if bytes.HasPrefix(magic, []byte{'7', 'z', 0xBC, 0xAF, 0x27, 0x1C}) {
-			return extract7z(ctx, archivePath, destDir, opts)
+			lower = ".7z"
+		} else if bytes.HasPrefix(magic, []byte{'P', 'K'}) {
+			lower = ".zip"
 		}
-		if bytes.HasPrefix(magic, []byte{'P', 'K', 0x03, 0x04}) {
-			return extractZip(ctx, archivePath, destDir, opts)
+	}
+	var entries []archiveEntry
+	var closer io.Closer
+	if strings.HasSuffix(lower, ".7z") {
+		r, err := sevenzip.OpenReader(archivePath)
+		if err != nil {
+			return nil, nil, err
 		}
-		return SyncStats{}, fmt.Errorf("不支持的压缩包格式: %s", filepath.Base(archivePath))
+		closer = r
+		for _, f := range r.File {
+			entries = append(entries, archiveEntry{relPath: f.Name, isDir: f.FileInfo().IsDir(), open: f.Open})
+		}
+	} else if strings.HasSuffix(lower, ".zip") {
+		r, err := zip.OpenReader(archivePath)
+		if err != nil {
+			return nil, nil, err
+		}
+		closer = r
+		for _, f := range r.File {
+			entries = append(entries, archiveEntry{relPath: f.Name, isDir: f.FileInfo().IsDir(), open: f.Open})
+		}
+	} else {
+		return nil, nil, fmt.Errorf("不支持的压缩包格式: %s", filepath.Base(archivePath))
 	}
+	for i := range entries {
+		raw := strings.ReplaceAll(entries[i].relPath, `\`, "/")
+		if err := validateRelPath(raw); err != nil {
+			closer.Close()
+			return nil, nil, err
+		}
+		entries[i].relPath = normalizeArchivePath(raw)
+	}
+	return entries, closer, nil
 }
 
-func extract7z(ctx context.Context, archivePath, destDir string, opts ExtractOptions) (SyncStats, error) {
-	r, err := sevenzip.OpenReader(archivePath)
-	if err != nil {
-		return SyncStats{}, fmt.Errorf("打开 7z 压缩包失败: %w", err)
-	}
-	defer r.Close()
-
-	entries := make([]archiveEntry, 0, len(r.File))
-	for _, f := range r.File {
-		fileRef := f
-		entries = append(entries, archiveEntry{
-			relPath: normalizeArchivePath(fileRef.Name),
-			isDir:   fileRef.FileInfo().IsDir(),
-			open:    fileRef.Open,
-		})
-	}
-	return applyArchiveEntries(ctx, entries, destDir, opts)
-}
-
-func extractZip(ctx context.Context, archivePath, destDir string, opts ExtractOptions) (SyncStats, error) {
-	r, err := zip.OpenReader(archivePath)
-	if err != nil {
-		return SyncStats{}, fmt.Errorf("打开 zip 压缩包失败: %w", err)
-	}
-	defer r.Close()
-
-	entries := make([]archiveEntry, 0, len(r.File))
-	for _, f := range r.File {
-		fileRef := f
-		entries = append(entries, archiveEntry{
-			relPath: normalizeArchivePath(fileRef.Name),
-			isDir:   fileRef.FileInfo().IsDir(),
-			open:    fileRef.Open,
-		})
-	}
-	return applyArchiveEntries(ctx, entries, destDir, opts)
-}
-
-func applyArchiveEntries(ctx context.Context, entries []archiveEntry, destDir string, opts ExtractOptions) (SyncStats, error) {
-	var stats SyncStats
-	destRootAbs, err := filepath.Abs(destDir)
-	if err != nil {
-		return stats, err
-	}
-
-	stripPrefix := detectSingleWrapperPrefix(entries)
-
-	// 统计实际文件条目总数以报告准确进度
-	fileTotal := 0
+func prepareArchiveEntries(entries []archiveEntry, opts ExtractOptions, modPatch bool) ([]archiveEntry, error) {
+	prefix := detectSingleWrapperPrefix(entries)
+	var prepared []archiveEntry
 	for _, e := range entries {
-		if !e.isDir && trimWrapper(e.relPath, stripPrefix) != "" {
-			fileTotal++
+		e.relPath = trimWrapper(e.relPath, prefix)
+		if e.relPath == "" {
+			continue
+		}
+		if err := validatePortablePath(e.relPath); err != nil {
+			return nil, err
+		}
+		e.skipped = (modPatch && !isPatchPayload(e.relPath, e.isDir)) || (opts.ExcludeRootDocs && !e.isDir && isExcludedRootDoc(e.relPath))
+		prepared = append(prepared, e)
+	}
+	if err := validateArchivePaths(prepared); err != nil {
+		return nil, err
+	}
+	if modPatch {
+		files := 0
+		for _, e := range prepared {
+			if !e.isDir && !e.skipped {
+				files++
+			}
+		}
+		if files == 0 {
+			return nil, errors.New("补丁归档不包含可同步文件")
 		}
 	}
+	return prepared, nil
+}
 
+func preflightArchiveTargets(ctx context.Context, root *instanceRoot, entries []archiveEntry, incremental bool) error {
+	resolvedFiles := make(map[string]string)
+	for _, e := range entries {
+		if e.skipped {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		resolved, err := root.resolve(e.relPath)
+		if err != nil {
+			return fmt.Errorf("检查路径 %s 失败: %w", e.relPath, err)
+		}
+		if e.isDir {
+			info, err := root.root.Stat(resolved)
+			if err == nil && !info.IsDir() {
+				return fmt.Errorf("目录目标已是文件: %s", e.relPath)
+			}
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			continue
+		}
+		key := strings.ToLower(resolved)
+		if previous, ok := resolvedFiles[key]; ok {
+			return fmt.Errorf("补丁路径指向同一目标: %s 与 %s", previous, e.relPath)
+		}
+		resolvedFiles[key] = e.relPath
+		info, err := root.root.Stat(resolved)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("目标不是普通文件: %s", e.relPath)
+		}
+		if info.Mode().Perm()&0222 != 0 {
+			continue
+		}
+		if !incremental {
+			return fmt.Errorf("目标文件为只读，请先自行调整权限: %s", e.relPath)
+		}
+		// 只读且内容未变无需覆写；只对这一分支读取归档内容。
+		local, err := root.digest(e.relPath, false)
+		if err != nil {
+			return err
+		}
+		reader, err := e.open()
+		if err != nil {
+			return err
+		}
+		h := sha256.New()
+		_, err = io.Copy(h, contextReader{ctx, reader})
+		closeErr := reader.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if local != hex.EncodeToString(h.Sum(nil)) {
+			return fmt.Errorf("目标文件为只读，请先自行调整权限: %s", e.relPath)
+		}
+	}
+	return nil
+}
+
+func applyPreparedArchiveEntries(ctx context.Context, root *instanceRoot, entries []archiveEntry, opts ExtractOptions) (SyncStats, error) {
+	var stats SyncStats
+	total := 0
+	for _, e := range entries {
+		if !e.isDir {
+			total++
+		}
+	}
 	processed := 0
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-
-		rel := trimWrapper(e.relPath, stripPrefix)
-		if rel == "" {
-			continue
-		}
-
-		if err := validateRelPath(rel); err != nil {
-			return stats, err
-		}
-
+		rel := e.relPath
 		if e.isDir {
-			targetDir, err := safeJoin(destRootAbs, rel)
+			if e.skipped {
+				continue
+			}
+			resolved, err := root.resolve(rel)
 			if err != nil {
 				return stats, err
 			}
-			if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			if err = root.root.MkdirAll(resolved, 0755); err != nil {
 				return stats, err
 			}
 			continue
 		}
-
 		processed++
-		if opts.ExcludeRootDocs && isExcludedRootDoc(rel) {
+		if e.skipped || (opts.ExcludeRootDocs && isExcludedRootDoc(rel)) {
 			stats.Skipped++
-			if opts.OnProgress != nil {
-				opts.OnProgress(processed, fileTotal, rel)
+		} else {
+			if name, ok := extractManagedModName(rel); ok {
+				stats.ModFiles = append(stats.ModFiles, name)
 			}
-			continue
+			reader, err := e.open()
+			if err != nil {
+				return stats, fmt.Errorf("读取归档文件 %s 失败: %w", rel, err)
+			}
+			action, err := root.writeStream(ctx, rel, reader, opts.IncrementalHash)
+			closeErr := reader.Close()
+			if err != nil {
+				return stats, fmt.Errorf("写入文件 %s 失败: %w", rel, err)
+			}
+			if closeErr != nil {
+				return stats, fmt.Errorf("关闭归档文件 %s 失败: %w", rel, closeErr)
+			}
+			switch action {
+			case fileAdded:
+				stats.Added++
+			case fileUpdated:
+				stats.Updated++
+			case fileUnchanged:
+				stats.Unchanged++
+			}
 		}
-
-		// 记录压缩包中归属 __yagp__ 托管的模组文件名
-		if modName, ok := extractManagedModName(rel); ok {
-			stats.ModFiles = append(stats.ModFiles, modName)
-		}
-
-		targetPath, err := safeJoin(destRootAbs, rel)
-		if err != nil {
-			return stats, err
-		}
-
-		rc, err := e.open()
-		if err != nil {
-			return stats, fmt.Errorf("读取压缩条目 %s 失败: %w", rel, err)
-		}
-		action, werr := writeStreamAtomic(targetPath, rc, opts.IncrementalHash)
-		_ = rc.Close()
-		if werr != nil {
-			return stats, fmt.Errorf("写入文件 %s 失败: %w", rel, werr)
-		}
-
-		switch action {
-		case fileAdded:
-			stats.Added++
-		case fileUpdated:
-			stats.Updated++
-		case fileUnchanged:
-			stats.Unchanged++
-		}
-
 		if opts.OnProgress != nil {
-			opts.OnProgress(processed, fileTotal, rel)
+			opts.OnProgress(processed, total, rel)
 		}
 	}
-
 	return stats, nil
 }
 
@@ -222,74 +309,6 @@ const (
 	fileUpdated
 	fileUnchanged
 )
-
-// writeStreamAtomic 将数据流安全写入目标路径；若 incremental 为 true 且本地文件存在且 SHA-256 相同，则跳过覆写。
-func writeStreamAtomic(targetPath string, r io.Reader, incremental bool) (fileWriteOutcome, error) {
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-		return 0, err
-	}
-
-	localSHA, existed := "", false
-	if st, err := os.Stat(targetPath); err == nil && !st.IsDir() {
-		existed = true
-		if incremental {
-			if h, herr := FileSHA256(targetPath); herr == nil {
-				localSHA = h
-			}
-		}
-	}
-
-	tmpFile, err := os.CreateTemp(filepath.Dir(targetPath), ".yagp-extract-*")
-	if err != nil {
-		return 0, err
-	}
-	tmpPath := tmpFile.Name()
-	closed := false
-	defer func() {
-		if !closed {
-			_ = tmpFile.Close()
-		}
-		_ = os.Remove(tmpPath)
-	}()
-
-	hasher := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmpFile, hasher), r); err != nil {
-		return 0, err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return 0, err
-	}
-	closed = true
-
-	if incremental && existed && localSHA != "" {
-		newSHA := hex.EncodeToString(hasher.Sum(nil))
-		if strings.EqualFold(localSHA, newSHA) {
-			return fileUnchanged, nil
-		}
-	}
-
-	if err := os.Chmod(tmpPath, 0o644); err != nil && !os.IsPermission(err) {
-		// Windows 上 Chmod 行为有限，忽略非致命权限差异
-	}
-	if err := replaceFile(tmpPath, targetPath); err != nil {
-		return 0, err
-	}
-
-	if existed {
-		return fileUpdated, nil
-	}
-	return fileAdded, nil
-}
-
-// replaceFile 在跨平台环境下覆盖目标文件（兼容 Windows 目标只读或已存在情形）。
-func replaceFile(srcTmp, dst string) error {
-	if err := os.Rename(srcTmp, dst); err == nil {
-		return nil
-	}
-	_ = os.Chmod(dst, 0o644)
-	_ = os.Remove(dst)
-	return os.Rename(srcTmp, dst)
-}
 
 // FileSHA256 计算本地文件的十六进制小写 SHA-256。
 func FileSHA256(filePath string) (string, error) {
@@ -351,25 +370,6 @@ func validateRelPath(rel string) error {
 	return nil
 }
 
-func safeJoin(destRootAbs, rel string) (string, error) {
-	if err := validateRelPath(rel); err != nil {
-		return "", err
-	}
-	joined := filepath.Join(destRootAbs, filepath.FromSlash(rel))
-	joinedAbs, err := filepath.Abs(joined)
-	if err != nil {
-		return "", err
-	}
-	prefix := destRootAbs
-	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
-		prefix += string(filepath.Separator)
-	}
-	if joinedAbs != destRootAbs && !strings.HasPrefix(joinedAbs, prefix) {
-		return "", fmt.Errorf("安全拦截：目标路径越出游戏目录 (%s)", rel)
-	}
-	return joinedAbs, nil
-}
-
 // detectSingleWrapperPrefix 检测压缩包是否被单层非游戏目录包裹（例如 patch-2026-12-01/config/...），若是则自动剥离外层目录。
 func detectSingleWrapperPrefix(entries []archiveEntry) string {
 	firstSeg := ""
@@ -399,7 +399,16 @@ func detectSingleWrapperPrefix(entries []archiveEntry) string {
 		}
 	}
 	if firstSeg != "" && hasNested {
-		return firstSeg + "/"
+		for _, e := range entries {
+			inner := strings.TrimPrefix(e.relPath, firstSeg+"/")
+			child := strings.SplitN(inner, "/", 2)[0]
+			if _, ok := knownMCRootEntries[strings.ToLower(child)]; ok {
+				return firstSeg + "/"
+			}
+			if strings.HasSuffix(strings.ToLower(child), ".lang") {
+				return firstSeg + "/"
+			}
+		}
 	}
 	return ""
 }

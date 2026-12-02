@@ -26,8 +26,20 @@ permissions:
   contents: write
 
 jobs:
+  windows-test:
+    name: Windows native tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go test ./...
+
   build-and-release:
     name: Build & Publish Release
+    needs: windows-test
     runs-on: ubuntu-latest
 
     steps:
@@ -44,12 +56,20 @@ jobs:
 
       - name: Resolve version metadata
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            RAW_TAG="${{ inputs.tag_name }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            RAW_TAG="$INPUT_TAG"
           else
             RAW_TAG="${GITHUB_REF_NAME}"
           fi
+          if [[ ! "$RAW_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "版本标签必须为 vMajor.Minor.Patch，可附预发布号及构建元数据"
+            exit 1
+          fi
+          git check-ref-format "refs/tags/$RAW_TAG"
           CLEAN_VER="${RAW_TAG#v}"
           SHORT_SHA="$(git rev-parse --short HEAD)"
           BUILD_TIME="$(TZ=Asia/Shanghai date '+%Y-%m-%d_%H:%M:%S_CST')"
@@ -70,6 +90,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os
+          import json
           from pathlib import Path
           import re
 
@@ -88,13 +109,20 @@ jobs:
               raise SystemExit(f"CHANGELOG.md 缺少 {version} 的更新内容")
           Path("dist").mkdir(exist_ok=True)
           Path("dist/RELEASE_NOTES.md").write_text("\n".join(notes).strip() + "\n", encoding="utf-8")
+          changes = [line[2:] for line in notes if line.startswith("- ")]
+          Path("dist/CHANGELOG.json").write_text(json.dumps(changes, ensure_ascii=False), encoding="utf-8")
           PY
 
       - name: Build multi-platform artifacts
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_COMMIT: ${{ steps.meta.outputs.commit }}
+          RELEASE_BUILD_TIME: ${{ steps.meta.outputs.build_time }}
         run: |
           mkdir -p dist
           PKG="github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/version"
-          LDFLAGS="-s -w -X ${PKG}.Version=${{ steps.meta.outputs.version }} -X ${PKG}.Commit=${{ steps.meta.outputs.commit }} -X ${PKG}.BuildTime=${{ steps.meta.outputs.build_time }}"
+          LDFLAGS="-s -w -X ${PKG}.Version=${RELEASE_VERSION} -X ${PKG}.Commit=${RELEASE_COMMIT} -X ${PKG}.BuildTime=${RELEASE_BUILD_TIME}"
 
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/yagp-windows-amd64.exe ./cmd/yagp
           CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/yagp-windows-arm64.exe ./cmd/yagp
@@ -103,47 +131,13 @@ jobs:
 
           (
             cd dist
-            zip -9 yagp-${{ steps.meta.outputs.tag }}-windows-amd64.zip yagp-windows-amd64.exe
-            zip -9 yagp-${{ steps.meta.outputs.tag }}-windows-arm64.zip yagp-windows-arm64.exe
-            tar -czf yagp-${{ steps.meta.outputs.tag }}-linux-amd64.tar.gz yagp-linux-amd64
-            tar -czf yagp-${{ steps.meta.outputs.tag }}-linux-arm64.tar.gz yagp-linux-arm64
+            zip -9 "yagp-${RELEASE_TAG}-windows-amd64.zip" yagp-windows-amd64.exe
+            zip -9 "yagp-${RELEASE_TAG}-windows-arm64.zip" yagp-windows-arm64.exe
+            tar -czf "yagp-${RELEASE_TAG}-linux-amd64.tar.gz" yagp-linux-amd64
+            tar -czf "yagp-${RELEASE_TAG}-linux-arm64.tar.gz" yagp-linux-arm64
             sha256sum yagp-windows-amd64.exe yagp-windows-arm64.exe yagp-linux-amd64 yagp-linux-arm64 *.zip *.tar.gz > SHA256SUMS.txt
           )
           cat dist/SHA256SUMS.txt
-
-      - name: Update version.json on main (when requested via workflow_dispatch)
-        if: github.event_name == 'workflow_dispatch' && inputs.version_policy != 'keep'
-        run: |
-          git checkout main
-          git pull --ff-only origin main
-          python3 - << 'PY'
-          import json
-
-          ver = "${{ steps.meta.outputs.version }}"
-          policy = "${{ inputs.version_policy }}"
-          with open("version.json", "r", encoding="utf-8") as f:
-              data = json.load(f)
-
-          data["latest_version"] = ver
-          if policy == "prompt":
-              data["prompt_version"] = ver
-          elif policy == "force":
-              data["prompt_version"] = ver
-              data["force_version"] = ver
-
-          data["release_url"] = "https://github.com/${{ github.repository }}/releases/tag/${{ steps.meta.outputs.tag }}"
-          with open("version.json", "w", encoding="utf-8") as f:
-              json.dump(data, f, ensure_ascii=False, indent=2)
-              f.write("\n")
-          PY
-
-          if ! git diff --quiet version.json; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add version.json
-            git commit -m "chore(release): update version.json to ${{ steps.meta.outputs.tag }} (${{ inputs.version_policy }})"
-            git push origin main
-          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -160,3 +154,45 @@ jobs:
             dist/*.zip
             dist/*.tar.gz
             dist/SHA256SUMS.txt
+
+      - name: Update version.json on main (when requested via workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.version_policy != 'keep'
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          VERSION_POLICY: ${{ inputs.version_policy }}
+        run: |
+          git checkout main
+          git pull --ff-only origin main
+          python3 - << 'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          ver = os.environ["RELEASE_VERSION"]
+          policy = os.environ["VERSION_POLICY"]
+          with open("version.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          data["latest_version"] = ver
+          if policy == "prompt":
+              data["prompt_version"] = ver
+          elif policy == "force":
+              data["prompt_version"] = ver
+              data["force_version"] = ver
+
+          data["release_url"] = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/tag/{os.environ['RELEASE_TAG']}"
+          data["changelog"] = json.loads(Path("dist/CHANGELOG.json").read_text(encoding="utf-8"))
+          with open("version.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+
+          go test ./internal/version
+          if ! git diff --quiet version.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add version.json
+            git commit -m "chore(release): update version.json to ${RELEASE_TAG} (${VERSION_POLICY})"
+            git push origin main
+          fi

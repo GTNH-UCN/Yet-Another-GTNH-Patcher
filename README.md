@@ -34,22 +34,23 @@ chmod +x ./yagp-linux-amd64
 1. **关闭游戏并备份重要实例文件。** YAGP 会覆盖补丁源提供的配置，不提供整个实例的备份或事务回滚。
 2. **选择实际游戏目录。** 指向包含 `mods/`、`config/` 的 `.minecraft` 或启动器隔离实例目录；误选外层目录时，可按 `Tab` 采纳内层实例建议。
 3. **确认代理状态。** 默认读取 Windows 系统代理或 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量。直连会标红；也可以按 `s` 设置 HTTP / SOCKS5 代理。状态旁显示“连接异常”时，先检查代理再更新。
-4. **选择更新任务。** 按 `1` 更新汉化，`2` 同步 Mod/Config，`3` 依次更新两者。检测到名单内的手动附属 Mod 时，先列出文件并请求接管确认，默认取消。
+4. **选择更新任务。** 按 `1` 一键更新汉化和 Patch，`2` 单独更新汉化，`3` 单独同步 Patch。检测到名单内的手动附属 Mod 时，先列出文件并请求接管确认，默认取消。
 
 [完整使用指南](./docs/USAGE.md) 说明快捷键、目录选择、配置保存位置及常见问题。
 
-## 0.2.0 的主要能力
+## 主要能力（含未发布修复）
 
 - **Release 逐文件增量同步**：默认补丁源为 [GTNH-UCN/GTNH2026-Patch](https://github.com/GTNH-UCN/GTNH2026-Patch)。按完整清单检查本地哈希，仅下载缺失或变化的文件；同一版本下的本地损坏也会发现并修复。
-- **校验后再安装**：清单模式校验 SHA-256 和文件大小，全部变化文件下载、校验通过后才开始安装。清单无效时显示“清单不可用”，停止同步与清理。
-- **后缀模组管理**：受管文件采用 `ysmu-3.1__yagp__.jar` 等名称。成功同步后清理旧版受管 Mod 与历史 `__yagp__*.jar` 前缀文件；24 个指定手动附属 Mod 须经确认且替代包安装成功后才接管。其他 Mod 保留。
+- **校验后再安装**：清单模式校验 SHA-256 和文件大小，全部变化文件下载、校验通过后才开始安装。清单无效时显示“清单不可用”，停止同步与清理；Release 查询失败不改用分支内容。
+- **后缀模组管理**：受管文件采用 `ysmu-3.1__yagp__.jar` 等名称。成功同步后清理旧版受管 Mod 与历史 `__yagp__*.jar` 前缀文件；24 个指定手动附属 Mod 须经确认且替代包安装成功后才接管。其他 Mod 保留。纯配置/资源补丁不含受管 Mod 时，先列出全部待清理受管 Mod 并请求单独确认，默认取消。
+- **明确文件边界**：Patch 只安装 `mods/config/scripts/resources/resourcepacks/shaderpacks` 内的资源，不覆盖玩家存档和地图。允许实例内部目录链接，拒绝链接越出实例；只读文件需要修改时明确报错，由玩家解除只读后重试。
 - **原生汉化安装**：获取 [Translation-of-GTNH](https://github.com/GTNH-UCN/Translation-of-GTNH) 最新 `.7z` / `.zip`，默认过滤根目录 `看我.md`、`GTNH介绍.txt`，跳过内容未变的磁盘写入。汉化仍按整包下载。
 - **可调多线程下载**：默认 8 线程，支持 1–32 线程；服务器支持 Range 且文件足够大时分片并行，小文件使用单流。GitHub API 限流时支持网页查询回退。
 - **客户端更新提示**：启动读取 [`version.json`](./version.json)，区分可选、推荐与强制升级。下载新客户端后手动替换程序，不自动替换正在运行的可执行文件。
 
 ## 配置与诊断
 
-偏好配置保存于 Windows 的 `%AppData%\yagp\config.json`，Linux 的 `$XDG_CONFIG_HOME/yagp/config.json`（未设置时为 `~/.config/yagp/config.json`）。每个游戏实例另外保存 `.yagp-state.json`，记录已应用的版本；它不是实例备份。
+偏好配置保存于 Windows 的 `%AppData%\yagp\config.json`，Linux 的 `$XDG_CONFIG_HOME/yagp/config.json`（未设置时为 `~/.config/yagp/config.json`）。配置损坏或读取失败时保留原文件并报错，不静默重置为默认值。每个游戏实例另外保存 `.yagp-state.json`，记录已应用的版本；它不是实例备份。主界面按 `l` 可查看本次会话的完整日志。
 
 ```powershell
 .\yagp-windows-amd64.exe --version

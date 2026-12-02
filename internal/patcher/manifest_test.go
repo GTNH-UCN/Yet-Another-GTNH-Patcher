@@ -40,7 +40,7 @@ func TestValidateReleaseManifestRejectsUnsafeAndIncompleteData(t *testing.T) {
 		"invalid hex":     func(m *PatchManifest) { m.Files[0].SHA256 = strings.Repeat("z", 64) },
 		"negative size":   func(m *PatchManifest) { m.Files[0].Size = -1 },
 		"missing size":    func(m *PatchManifest) { m.Files[0].Size = 0 },
-		"no managed mods": func(m *PatchManifest) { m.Files[0].Path = "config/only.cfg" },
+
 		"file URL":        func(m *PatchManifest) { m.Files[0].URL = "file:///etc/passwd" },
 		"relative URL":    func(m *PatchManifest) { m.Files[0].URL = "/download/file.bin" },
 		"URL credentials": func(m *PatchManifest) { m.Files[0].URL = "https://user:pass@example.com/file" },
@@ -137,8 +137,8 @@ func TestInvalidReleaseManifestDoesNotFallBackToArchiveOrBranch(t *testing.T) {
 				asset.Digest = "sha256:" + shaHex([]byte("different"))
 			}
 			client, unexpected := releaseTestClient(t, asset, netclient.ReleaseAsset{Name: "patch.zip", BrowserDownloadURL: srv.URL + "/patch.zip"})
-			check := CheckModPatch(context.Background(), client, "owner/repo", "")
-			if check.Ready || check.Mode != ModPatchManifest || !strings.Contains(check.StatusNote, "清单不可用") || unexpected.Load() != 0 || archiveHits.Load() != 0 {
+			check, checkErr := CheckModPatch(context.Background(), client, "owner/repo", "")
+			if checkErr == nil || check.Ready || check.Mode != ModPatchManifest || !strings.Contains(check.StatusNote, "清单不可用") || unexpected.Load() != 0 || archiveHits.Load() != 0 {
 				t.Fatalf("invalid manifest must be explicit: %+v fallback=%d zip=%d", check, unexpected.Load(), archiveHits.Load())
 			}
 		})
@@ -244,33 +244,33 @@ func TestReleaseSyncOnlyDownloadsChangedOrDamagedFiles(t *testing.T) {
 	}
 	manifestBytes, _ = json.Marshal(manifest)
 	client, _ := releaseTestClient(t, netclient.ReleaseAsset{Name: "manifest.json", BrowserDownloadURL: srv.URL + "/manifest.json", Digest: "sha256:" + shaHex(manifestBytes)})
-	check := CheckModPatch(context.Background(), client, "owner/repo", dir)
-	if !check.Ready || check.Mode != ModPatchManifest {
+	check, checkErr := CheckModPatch(context.Background(), client, "owner/repo", dir)
+	if checkErr != nil || !check.Ready || check.Mode != ModPatchManifest {
 		t.Fatalf("release not ready: %+v", check)
 	}
-	stats, err := SyncModPatch(context.Background(), migrationDirectProxy(), 1, check, dir, true, []string{"ysmu-3.1.jar"}, nil)
+	stats, err := runModPatchTest(context.Background(), migrationDirectProxy(), 1, check, dir, true, []string{"ysmu-3.1.jar"}, nil)
 	if err != nil || stats.Updated != 2 || stats.LegacyRemoved != 1 || stats.Removed != 1 {
 		t.Fatalf("initial sync: %+v %v", stats, err)
 	}
 	if modHits.Load() != 1 || configHits.Load() != 1 {
 		t.Fatalf("initial downloads %d/%d", modHits.Load(), configHits.Load())
 	}
-	check = CheckModPatch(context.Background(), client, "owner/repo", dir)
-	if !check.UpToDate {
+	check, checkErr = CheckModPatch(context.Background(), client, "owner/repo", dir)
+	if checkErr != nil || !check.UpToDate {
 		t.Fatal("clean instance must be up to date")
 	}
-	stats, err = SyncModPatch(context.Background(), migrationDirectProxy(), 1, check, dir, true, nil, nil)
+	stats, err = runModPatchTest(context.Background(), migrationDirectProxy(), 1, check, dir, true, nil, nil)
 	if err != nil || stats.Unchanged != 2 || modHits.Load() != 1 || configHits.Load() != 1 {
 		t.Fatalf("clean sync downloaded data: %+v %v", stats, err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "config", "test.cfg"), []byte("local damage"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	check = CheckModPatch(context.Background(), client, "owner/repo", dir)
-	if check.UpToDate {
+	check, checkErr = CheckModPatch(context.Background(), client, "owner/repo", dir)
+	if checkErr != nil || check.UpToDate {
 		t.Fatal("same release tag must still detect damaged local file")
 	}
-	stats, err = SyncModPatch(context.Background(), migrationDirectProxy(), 1, check, dir, true, nil, nil)
+	stats, err = runModPatchTest(context.Background(), migrationDirectProxy(), 1, check, dir, true, nil, nil)
 	if err != nil || stats.Updated != 1 || stats.Unchanged != 1 || modHits.Load() != 1 || configHits.Load() != 2 {
 		t.Fatalf("single-file repair: %+v %v hits=%d/%d", stats, err, modHits.Load(), configHits.Load())
 	}
@@ -283,7 +283,7 @@ func TestReleaseFileSizeMismatchPreservesOriginalFiles(t *testing.T) {
 	m := validTestManifest()
 	m.Files[0].URL, m.Files[0].Size = srv.URL, 999
 	check := ModPatchCheck{Mode: ModPatchManifest, Ready: true, manifest: &m}
-	_, err := SyncModPatch(context.Background(), migrationDirectProxy(), 1, check, dir, true, []string{"ysmu-3.1.jar"}, nil)
+	_, err := runModPatchTest(context.Background(), migrationDirectProxy(), 1, check, dir, true, []string{"ysmu-3.1.jar"}, nil)
 	if err == nil || !strings.Contains(err.Error(), "大小不符") {
 		t.Fatalf("size mismatch accepted: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestReleaseSyncAcceptsEmptyConfigWithDefaultThreads(t *testing.T) {
 	m.Files[0].URL = srv.URL + "/mod"
 	m.Files = append(m.Files, PatchManifestFile{Path: "config/empty.cfg", SHA256: shaHex(nil), Size: 0, URL: srv.URL + "/empty"})
 	check := ModPatchCheck{Mode: ModPatchManifest, Ready: true, manifest: &m}
-	if _, err := SyncModPatch(context.Background(), migrationDirectProxy(), 8, check, dir, true, []string{"ysmu-3.1.jar"}, nil); err != nil {
+	if _, err := runModPatchTest(context.Background(), migrationDirectProxy(), 8, check, dir, true, []string{"ysmu-3.1.jar"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(filepath.Join(dir, "config", "empty.cfg"))

@@ -29,7 +29,7 @@ func TestMigrationSyncRequiresConfirmationBeforeChanges(t *testing.T) {
 	}))
 	defer srv.Close()
 	check := migrationCheck([]PatchManifestFile{{Path: "mods/ysmu-3.1__yagp__.jar", URL: srv.URL}})
-	_, err := SyncModPatch(context.Background(), migrationDirectProxy(), 1, check, gameDir, true, nil, nil)
+	_, err := runModPatchTest(context.Background(), migrationDirectProxy(), 1, check, gameDir, true, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "尚未确认") {
 		t.Fatalf("unconfirmed migration = %v", err)
 	}
@@ -50,7 +50,7 @@ func TestMigrationSyncVerifiesGitBlobsThenRemovesConfirmedLegacy(t *testing.T) {
 		{Path: "mods/ysmu-3.1__yagp__.jar", URL: srv.URL + "/managed", GitSHA: migrationGitBlobHex(files["/managed"])},
 		{Path: "config/test.cfg", URL: srv.URL + "/config", GitSHA: migrationGitBlobHex(files["/config"])},
 	})
-	stats, err := SyncModPatch(context.Background(), migrationDirectProxy(), 1, check, gameDir, true, []string{"ysmu-3.1.jar"}, nil)
+	stats, err := runModPatchTest(context.Background(), migrationDirectProxy(), 1, check, gameDir, true, []string{"ysmu-3.1.jar"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestMigrationSyncFailedDownloadsPreserveOriginals(t *testing.T) {
 			} else if failure == "sha256 mismatch" {
 				entries[1].SHA256 = shaHex([]byte("expected different content"))
 			}
-			_, err := SyncModPatch(context.Background(), migrationDirectProxy(), 1, migrationCheck(entries), gameDir, true, []string{"ysmu-3.1.jar"}, nil)
+			_, err := runModPatchTest(context.Background(), migrationDirectProxy(), 1, migrationCheck(entries), gameDir, true, []string{"ysmu-3.1.jar"}, nil)
 			if err == nil {
 				t.Fatal("expected failed migration")
 			}
@@ -124,7 +124,7 @@ func TestMigrationSyncCanceledFromProgressKeepsLegacy(t *testing.T) {
 	defer cancel()
 	var canceled bool
 	check := migrationCheck([]PatchManifestFile{{Path: "mods/ysmu-3.1__yagp__.jar", URL: srv.URL, GitSHA: migrationGitBlobHex("new managed mod")}})
-	_, err := SyncModPatch(ctx, migrationDirectProxy(), 1, check, gameDir, true, []string{"ysmu-3.1.jar"}, func(p StageProgress) {
+	_, err := runModPatchTest(ctx, migrationDirectProxy(), 1, check, gameDir, true, []string{"ysmu-3.1.jar"}, func(p StageProgress) {
 		if p.BytesDone > 0 {
 			canceled = true
 			cancel()
@@ -136,12 +136,12 @@ func TestMigrationSyncCanceledFromProgressKeepsLegacy(t *testing.T) {
 	assertMigrationOriginals(t, gameDir, originals)
 }
 
-func TestMigrationSyncRefusesRemovalWithoutRemoteReplacement(t *testing.T) {
+func TestMigrationSyncRejectsEntirelyEmptySnapshot(t *testing.T) {
 	gameDir, originals := migrationGameDir(t)
-	// 本地即使有同名受管文件，也不能代替当前远端清单的明确声明。
+	// 零受管集合允许经确认清理，但整个资源集合为空仍必须拒绝。
 	check := migrationCheck(nil)
-	_, err := SyncModPatch(context.Background(), migrationDirectProxy(), 1, check, gameDir, true, []string{"ysmu-3.1.jar"}, nil)
-	if err == nil || !strings.Contains(err.Error(), "缺少远端受管替代文件") {
+	_, err := runModPatchTest(context.Background(), migrationDirectProxy(), 1, check, gameDir, true, []string{"ysmu-3.1.jar"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "不包含任何文件") {
 		t.Fatalf("missing replacement = %v", err)
 	}
 	assertMigrationOriginals(t, gameDir, originals)
@@ -155,9 +155,9 @@ func TestMigrationSyncRejectsMissingReplacementBeforeDownloads(t *testing.T) {
 		_, _ = io.WriteString(w, "new config")
 	}))
 	defer srv.Close()
-	check := migrationCheck([]PatchManifestFile{{Path: "config/test.cfg", URL: srv.URL, GitSHA: migrationGitBlobHex("new config")}})
-	_, err := SyncModPatch(context.Background(), migrationDirectProxy(), 1, check, gameDir, true, []string{"ysmu-3.1.jar"}, nil)
-	if err == nil || hits.Load() != 0 {
+	check := migrationCheck([]PatchManifestFile{{Path: "config/test.cfg", URL: srv.URL, GitSHA: migrationGitBlobHex("new config")}, {Path: "mods/another-1__yagp__.jar", URL: srv.URL, GitSHA: migrationGitBlobHex("other mod")}})
+	_, err := runModPatchTest(context.Background(), migrationDirectProxy(), 1, check, gameDir, true, []string{"ysmu-3.1.jar"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "缺少远端受管替代文件") || hits.Load() != 0 {
 		t.Fatalf("missing replacement must fail before download: hits=%d err=%v", hits.Load(), err)
 	}
 	assertMigrationOriginals(t, gameDir, originals)
@@ -170,7 +170,7 @@ func TestMigrationSyncUpgradesLegacyToNewManagedVersion(t *testing.T) {
 	}))
 	defer srv.Close()
 	check := migrationCheck([]PatchManifestFile{{Path: "mods/ysmu-4.0__yagp__.jar", URL: srv.URL, GitSHA: migrationGitBlobHex("new managed version")}})
-	stats, err := SyncModPatch(context.Background(), migrationDirectProxy(), 1, check, gameDir, true, []string{"ysmu-3.1.jar"}, nil)
+	stats, err := runModPatchTest(context.Background(), migrationDirectProxy(), 1, check, gameDir, true, []string{"ysmu-3.1.jar"}, nil)
 	if err != nil || stats.LegacyRemoved != 1 || stats.Removed != 2 {
 		t.Fatalf("new-version migration = %+v, %v", stats, err)
 	}
@@ -193,7 +193,14 @@ func TestSyncCancellationAtCleanupStopsFurtherDeletesAndStateSave(t *testing.T) 
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err := SyncModPatch(ctx, migrationDirectProxy(), 1, migrationCheck(nil), gameDir, true, nil, func(p StageProgress) {
+	os.MkdirAll(filepath.Join(gameDir, "config"), 0755)
+	os.WriteFile(filepath.Join(gameDir, "config", "keep.cfg"), []byte("keep"), 0644)
+	prepared, err := PrepareModPatch(ctx, migrationDirectProxy(), 1, migrationCheck([]PatchManifestFile{{Path: "config/keep.cfg", GitSHA: migrationGitBlobHex("keep")}}), gameDir, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Close()
+	_, err = ApplyPreparedModPatch(ctx, prepared, nil, prepared.ClearManagedNames, func(p StageProgress) {
 		if p.Stage == "cleanup" {
 			cancel()
 		}
@@ -236,7 +243,7 @@ func TestHistoricalPrefixMigrationDoesNotRequireManualTakeover(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			check := migrationCheck([]PatchManifestFile{{Path: "mods/ysmu-3.1__yagp__.jar", URL: srv.URL, GitSHA: expected}})
-			stats, err := SyncModPatch(ctx, migrationDirectProxy(), 1, check, dir, true, nil, func(p StageProgress) {
+			stats, err := runModPatchTest(ctx, migrationDirectProxy(), 1, check, dir, true, nil, func(p StageProgress) {
 				if outcome == "cancel" && p.BytesDone > 0 {
 					cancel()
 				}
@@ -279,7 +286,7 @@ func TestGitTreeManifestPinsAndEscapesRawURLs(t *testing.T) {
 			{"path":"mods/ysmu-3.1__yagp__.jar","type":"blob","sha":"mod-hash","size":12},
 			{"path":"mods/__yagp__ysmu-3.1.jar","type":"blob","sha":"legacy-hash"},
 			{"path":"mods/Custom.jar","type":"blob","sha":"custom-hash"},
-			{"path":"config/中文 #?.cfg","type":"blob","sha":"config-hash","size":13},
+			{"path":"config/中文 #.cfg","type":"blob","sha":"config-hash","size":13},
 			{"path":"README.md","type":"blob","sha":"docs-hash"},
 			{"path":"config/subdir","type":"tree","sha":"subtree-hash"}
 		]}`), nil
@@ -291,7 +298,7 @@ func TestGitTreeManifestPinsAndEscapesRawURLs(t *testing.T) {
 	if manifest.Files[0].URL != "https://raw.githubusercontent.com/owner/repo/"+revision+"/mods/ysmu-3.1__yagp__.jar" {
 		t.Fatalf("mod URL does not pin revision: %s", manifest.Files[0].URL)
 	}
-	wantConfigURL := "https://raw.githubusercontent.com/owner/repo/" + revision + "/config/%E4%B8%AD%E6%96%87%20%23%3F.cfg"
+	wantConfigURL := "https://raw.githubusercontent.com/owner/repo/" + revision + "/config/%E4%B8%AD%E6%96%87%20%23.cfg"
 	if manifest.Files[1].URL != wantConfigURL || manifest.Files[1].GitSHA != "config-hash" {
 		t.Fatalf("escaped config entry = %+v", manifest.Files[1])
 	}

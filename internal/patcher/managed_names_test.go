@@ -50,7 +50,7 @@ func TestReconcileSuffixAndHistoricalPrefixWithoutTouchingOtherFiles(t *testing.
 	if err := os.Mkdir(filepath.Join(mods, "directory__yagp__.jar"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	removed, err := ReconcileManagedMods(context.Background(), dir, []string{"ysmu-4.0__yagp__.jar"})
+	removed, err := reconcileManagedModsTest(context.Background(), dir, []string{"ysmu-4.0__yagp__.jar"})
 	want := []string{"__yagp__ysmu-3.1.jar", "ysmu-2.0__yagp__.jar"}
 	if err != nil || !reflect.DeepEqual(removed, want) {
 		t.Fatalf("removed = %v, %v; want %v", removed, err, want)
@@ -78,7 +78,7 @@ func TestHistoricalPrefixPreventsCleanStatusUntilReconciled(t *testing.T) {
 	if isLocalModPatchClean(dir, manifest) {
 		t.Fatal("old prefix must require cleanup even if suffix files already match")
 	}
-	if _, err := ReconcileManagedMods(context.Background(), dir, []string{"ysmu-4.0__yagp__.jar"}); err != nil {
+	if _, err := reconcileManagedModsTest(context.Background(), dir, []string{"ysmu-4.0__yagp__.jar"}); err != nil {
 		t.Fatal(err)
 	}
 	if !isLocalModPatchClean(dir, manifest) {

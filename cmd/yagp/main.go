@@ -41,9 +41,13 @@ func main() {
 		fmt.Fprintf(os.Stderr, "定位用户配置目录失败: %v\n", err)
 		os.Exit(1)
 	}
-	cfg, _ := config.Load(cfgPath)
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "读取配置失败 (%s): %v\n原配置已保留，请修正后重试。\n", cfgPath, err)
+		os.Exit(1)
+	}
 	if dirFlag != "" {
-		cfg.SetGameDir(dirFlag)
+		cfg.SetGameDir(gamedir.SanitizeInput(dirFlag))
 	}
 
 	if doctor {
@@ -93,6 +97,7 @@ func runDoctor(cfg config.Config, cfgPath string) {
 
 	if cfg.GameDir != "" {
 		val := gamedir.Validate(cfg.GameDir)
+		cfg.GameDir = val.CleanedPath
 		fmt.Printf("目录校验: valid=%v | %s (%s)\n", val.Valid, val.CleanedPath, val.Summary)
 	} else {
 		fmt.Println("目录校验: 尚未设置游戏目录")
@@ -102,6 +107,10 @@ func runDoctor(cfg config.Config, cfgPath string) {
 	if tErr != nil {
 		fmt.Printf("汉化仓库: 查询失败 (%v)\n", tErr)
 	} else {
-		fmt.Printf("汉化仓库: 最新 Release %s | 附件 %s (%d bytes)\n", tChk.RemoteRelease.TagName, tChk.Asset.Name, tChk.Asset.Size)
+		size := "大小未知"
+		if tChk.Asset.Size >= 0 {
+			size = fmt.Sprintf("%d bytes", tChk.Asset.Size)
+		}
+		fmt.Printf("汉化仓库: 最新 Release %s | 附件 %s (%s)\n", tChk.RemoteRelease.TagName, tChk.Asset.Name, size)
 	}
 }

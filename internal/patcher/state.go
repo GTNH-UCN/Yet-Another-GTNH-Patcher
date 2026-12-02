@@ -1,10 +1,11 @@
 package patcher
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"time"
 )
 
@@ -34,8 +35,19 @@ type InstanceState struct {
 // LoadState 读取目标游戏目录下的 .yagp-state.json；若尚未生成则返回空状态。
 func LoadState(gameDir string) (InstanceState, error) {
 	var st InstanceState
-	p := filepath.Join(gameDir, StateFileName)
-	data, err := os.ReadFile(p)
+	root, err := openInstanceRoot(gameDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return st, nil
+	}
+	if err != nil {
+		return st, err
+	}
+	defer root.root.Close()
+	resolved, err := root.resolve(StateFileName)
+	if err != nil {
+		return st, err
+	}
+	data, err := root.root.ReadFile(resolved)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return st, nil
@@ -51,16 +63,17 @@ func LoadState(gameDir string) (InstanceState, error) {
 // SaveState 先写入同目录临时文件，再重命名替换 .yagp-state.json。
 // 调用方负责串行写入同一实例；保存状态不回滚此前已应用的补丁文件。
 func SaveState(gameDir string, st InstanceState) error {
-	p := filepath.Join(gameDir, StateFileName)
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
 
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	root, err := openInstanceRoot(gameDir)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	defer root.root.Close()
+	_, err = root.writeStream(context.Background(), StateFileName, bytes.NewReader(data), true)
+	return err
 }

@@ -18,7 +18,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-const maxLogEntries = 8
+const maxLogEntries = 200
 
 // LogEntry 表示底部活动日志中的单条状态记录。
 type LogEntry struct {
@@ -38,26 +38,37 @@ type Model struct {
 	prevScreen Screen
 
 	// 网络与代理状态
-	proxyState   proxy.State
-	probeLoading bool
-	probeResult  *netclient.ProbeResult
+	proxyState      proxy.State
+	probeLoading    bool
+	probeResult     *netclient.ProbeResult
+	probeGeneration uint64
 
 	// 软件自身在线版本自检
-	updateLoading bool
-	updateResult  *version.CheckResult
-	updateErr     string
+	updateLoading        bool
+	updateResult         *version.CheckResult
+	updateErr            string
+	updateGeneration     uint64
+	initialUpdatePending bool
+	pendingUpdatePrompt  bool
+	quitRequested        bool
+	pendingCleanup       int
 
 	// 游戏目录校验与向导状态
 	dirValidation gamedir.Result
 	dirInput      textinput.Model
 	dirCandidates []string
 	dirCursor     int
+	confirmedDir  gamedir.Result
+	dirGeneration uint64
+	dirPending    bool
 
 	// 远端补丁仓库检查状态
-	checkingRemote bool
-	transCheck     *patcher.TranslationCheck
-	transErr       string
-	modPatchCheck  patcher.ModPatchCheck
+	checkingRemote   bool
+	transCheck       *patcher.TranslationCheck
+	transErr         string
+	modPatchCheck    patcher.ModPatchCheck
+	modPatchErr      string
+	remoteGeneration uint64
 
 	// 主菜单光标
 	menuCursor int
@@ -67,6 +78,8 @@ type Model struct {
 	legacyTask     string
 	legacyScroll   int
 	legacyContinue bool
+	clearManaged   bool
+	prepared       *patcher.PreparedModPatch
 
 	// 设置页表单状态
 	settingField     int // 0: 代理模式, 1: 自定义代理地址, 2: 下载并发线程数, 3: 过滤说明文档, 4: Mod/Config 仓库
@@ -77,20 +90,24 @@ type Model struct {
 	modRepoInput     textinput.Model
 
 	// 异步任务运行与实时进度流
-	busy        bool
-	busyTitle   string
-	curProgress patcher.StageProgress
-	progressCh  chan patcher.StageProgress
-	doneCh      chan taskDoneMsg
-	cancelTask  context.CancelFunc
-	progressBar progress.Model
-	spinner     spinner.Model
+	busy            bool
+	busyTitle       string
+	taskGeneration  uint64
+	taskPhase       string
+	cancelRequested bool
+	curProgress     patcher.StageProgress
+	progressCh      chan patcher.StageProgress
+	doneCh          chan taskDoneMsg
+	cancelTask      context.CancelFunc
+	progressBar     progress.Model
+	spinner         spinner.Model
 
 	// 最近操作日志
-	logs []LogEntry
+	logs      []LogEntry
+	logScroll int
 }
 
-// NewModel 初始化 TUI 主模型并根据本地配置决定初始进入目录向导还是主控台。
+// NewModel 初始化 TUI 状态；目录及在线版本在后台确认后进入对应页面。
 func NewModel(cfg config.Config, cfgPath string) Model {
 	styles := DefaultStyles()
 	pState := proxy.Resolve(cfg.ProxyMode, cfg.CustomProxyURL)
@@ -123,34 +140,28 @@ func NewModel(cfg config.Config, cfgPath string) Model {
 	sp.Spinner = spinner.MiniDot
 	sp.Style = lipgloss.NewStyle().Foreground(ColorBrand)
 
-	val := gamedir.Validate(cfg.GameDir)
-	candidates := buildDirCandidates(cfg.RecentGameDirs)
-
-	initialScreen := ScreenDashboard
-	if !val.Valid {
-		initialScreen = ScreenGameDir
-		dirIn.Focus()
-		// 若当前目录为空且自动扫描到了本地有效 GTNH 实例，预填首个候选项供用户直接确认
-		if cfg.GameDir == "" && len(candidates) > 0 {
-			dirIn.SetValue(candidates[0])
-			val = gamedir.Validate(candidates[0])
-		}
-	}
+	// 目录扫描与权限检查由 Init 的后台命令执行，构造和渲染不访问实例文件。
+	initialScreen := ScreenGameDir
+	dirIn.Focus()
 
 	m := Model{
-		cfg:              cfg,
-		cfgPath:          cfgPath,
-		styles:           styles,
-		width:            96,
-		height:           28,
-		screen:           initialScreen,
-		prevScreen:       initialScreen,
-		proxyState:       pState,
-		probeLoading:     true,
-		updateLoading:    true,
-		dirValidation:    val,
-		dirInput:         dirIn,
-		dirCandidates:    candidates,
+		cfg:                  cfg,
+		cfgPath:              cfgPath,
+		styles:               styles,
+		width:                96,
+		height:               28,
+		screen:               initialScreen,
+		prevScreen:           initialScreen,
+		proxyState:           pState,
+		probeLoading:         true,
+		updateLoading:        true,
+		dirGeneration:        1,
+		dirPending:           true,
+		probeGeneration:      1,
+		updateGeneration:     1,
+		initialUpdatePending: true,
+		dirInput:             dirIn,
+
 		modPatchCheck:    patcher.ModPatchCheck{StatusNote: "正在读取配置..."},
 		customProxyInput: proxyIn,
 		modRepoInput:     repoIn,
@@ -164,28 +175,14 @@ func NewModel(cfg config.Config, cfgPath string) Model {
 		m.appendLog("warn", "当前未使用代理（直连模式），若连接 GitHub 失败请开启系统代理或按 [s] 设置代理")
 	}
 
-	if val.Valid {
-		m.cfg.SetGameDir(val.CleanedPath)
-		_ = m.cfg.Save(cfgPath)
-		m.appendLog("ok", fmt.Sprintf("已加载 GTNH 目录: %s", val.CleanedPath))
-	} else {
-		m.appendLog("info", "请先指定并验证 GTNH 的 .minecraft 目录位置")
-	}
+	m.appendLog("info", "正在检查游戏目录，可输入实际实例路径")
 
 	return m
 }
 
-// Init 启动时并发执行：加载动画、在线软件版本检测、代理连通性探测与远端补丁检查。
+// Init 并发启动动画、版本检测、代理探测与目录校验；有效目录确认后检查补丁。
 func (m Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{
-		m.spinner.Tick,
-		m.cmdCheckAppUpdate(),
-		m.cmdProbeProxy(),
-	}
-	if m.dirValidation.Valid {
-		cmds = append(cmds, m.cmdCheckRemotePatches())
-	}
-	return tea.Batch(cmds...)
+	return tea.Batch(m.spinner.Tick, m.cmdCheckAppUpdate(), m.cmdProbeProxy(), m.cmdInitialDirectory())
 }
 
 func (m *Model) appendLog(level, msg string) {

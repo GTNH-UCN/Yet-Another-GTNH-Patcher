@@ -59,3 +59,40 @@ func TestDefaultPatchRepoAndExistingPreferences(t *testing.T) {
 		}
 	}
 }
+
+func TestInvalidConfigIsNotReplaced(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	for _, contents := range []string{`{"game_dir":"D:\Games"}`, `{"mod_patch_repo":"https://github.com/owner/repo"}`} {
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil {
+			t.Fatal("invalid configuration accepted")
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != contents {
+			t.Fatalf("configuration was changed after failed load: %q, %v", got, err)
+		}
+	}
+	cfg := Default()
+	cfg.ModPatchRepo = "owner/repo?token=private"
+	if err := cfg.Save(path); err == nil {
+		t.Fatal("invalid repository saved")
+	}
+}
+
+func TestRepositoryInput(t *testing.T) {
+	for _, input := range []string{"owner/repo", " GTNH-UCN/GTNH2026-Patch/ ", "owner/repo_name.v2"} {
+		if _, err := NormalizeRepository(input, false); err != nil {
+			t.Fatalf("valid repository %q rejected: %v", input, err)
+		}
+	}
+	for _, input := range []string{"", "owner", "owner/repo/branch", "https://github.com/owner/repo", "owner/..", "owner/repo#main", "owner/re po"} {
+		if _, err := NormalizeRepository(input, false); err == nil {
+			t.Fatalf("invalid repository %q accepted", input)
+		}
+	}
+	if got, err := NormalizeRepository(" ", true); err != nil || got != "" {
+		t.Fatalf("disabled source rejected: %q %v", got, err)
+	}
+}

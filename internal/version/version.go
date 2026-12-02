@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -63,6 +64,9 @@ func ParseSemVer(raw string) (SemVer, error) {
 
 	// 剥离构建元数据 +build
 	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		if !validIdentifiers(s[idx+1:], false) {
+			return SemVer{}, fmt.Errorf("无效的构建元数据: %q", raw)
+		}
 		s = s[:idx]
 	}
 
@@ -70,7 +74,7 @@ func ParseSemVer(raw string) (SemVer, error) {
 	if idx := strings.IndexByte(s, '-'); idx >= 0 {
 		pre = s[idx+1:]
 		s = s[:idx]
-		if pre == "" {
+		if !validIdentifiers(pre, true) {
 			return SemVer{}, fmt.Errorf("无效的预发布后缀: %q", raw)
 		}
 	}
@@ -82,8 +86,8 @@ func ParseSemVer(raw string) (SemVer, error) {
 
 	nums := make([]int, 3)
 	for i, part := range parts {
-		if part == "" {
-			return SemVer{}, fmt.Errorf("版本号段为空: %q", raw)
+		if !numericIdentifier(part) || len(part) > 1 && part[0] == '0' {
+			return SemVer{}, fmt.Errorf("版本号段必须是无前导零的非负整数: %q", raw)
 		}
 		v, err := strconv.Atoi(part)
 		if err != nil || v < 0 {
@@ -121,7 +125,56 @@ func (v SemVer) Compare(other SemVer) int {
 	if other.PreRelease == "" {
 		return -1
 	}
-	return strings.Compare(v.PreRelease, other.PreRelease)
+	left, right := strings.Split(v.PreRelease, "."), strings.Split(other.PreRelease, ".")
+	for i := 0; i < len(left) && i < len(right); i++ {
+		if left[i] == right[i] {
+			continue
+		}
+		ln, rn := numericIdentifier(left[i]), numericIdentifier(right[i])
+		if ln && rn && len(left[i]) != len(right[i]) {
+			return cmpInt(len(left[i]), len(right[i]))
+		}
+		if ln != rn {
+			if ln {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(left[i], right[i])
+	}
+	if len(left) == len(right) {
+		return 0
+	}
+	return cmpInt(len(left), len(right))
+}
+
+func numericIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validIdentifiers(s string, prerelease bool) bool {
+	for _, item := range strings.Split(s, ".") {
+		if item == "" {
+			return false
+		}
+		for _, c := range item {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-') {
+				return false
+			}
+		}
+		if prerelease && numericIdentifier(item) && len(item) > 1 && item[0] == '0' {
+			return false
+		}
+	}
+	return true
 }
 
 func (v SemVer) String() string {
@@ -141,6 +194,11 @@ func cmpInt(a, b int) int {
 
 // ValidateManifest 校验 version.json 字段完整性及版本单调约束（force <= prompt <= latest）。
 func ValidateManifest(m RemoteManifest) error {
+	if m.ReleaseURL != "" {
+		if err := ValidateReleaseURL(m.ReleaseURL); err != nil {
+			return err
+		}
+	}
 	latest, err := ParseSemVer(m.LatestVersion)
 	if err != nil {
 		return fmt.Errorf("latest_version 无效: %w", err)
@@ -159,6 +217,15 @@ func ValidateManifest(m RemoteManifest) error {
 	}
 	if prompt.Compare(latest) > 0 {
 		return fmt.Errorf("prompt_version (%s) 不能高于 latest_version (%s)", prompt, latest)
+	}
+	return nil
+}
+
+// ValidateReleaseURL 限制下载页面为带主机名的 HTTP(S) 绝对地址，禁止唤起本地文件或其他协议。
+func ValidateReleaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return errors.New("release_url 必须是无凭据的 HTTP(S) 网页绝对地址")
 	}
 	return nil
 }

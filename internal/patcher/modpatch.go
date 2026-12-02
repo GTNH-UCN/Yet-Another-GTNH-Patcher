@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -59,32 +58,40 @@ type ModPatchCheck struct {
 	Ready         bool
 	StatusNote    string
 
-	// 内部载荷，供 SyncModPatch 直接复用避免二次查询
+	// 内部载荷，供准备与执行阶段复用同一远端快照
 	manifest *PatchManifest
 	asset    *netclient.ReleaseAsset
 }
 
 // CheckModPatch 检查远端 Mod/Config 补丁仓库状态（兼容尚未就绪或未配置的平滑提示）。
-func CheckModPatch(ctx context.Context, client *http.Client, repo, gameDir string) ModPatchCheck {
+func CheckModPatch(ctx context.Context, client *http.Client, repo, gameDir string) (ModPatchCheck, error) {
 	repo = strings.Trim(strings.TrimSpace(repo), "/")
 	if repo == "" {
 		return ModPatchCheck{
 			Mode:       ModPatchUnconfigured,
 			Ready:      false,
 			StatusNote: "补丁源已停用（可在 [设置] 中填入 owner/repo 启用 __yagp__ 增量同步）",
-		}
+		}, nil
 	}
 
 	res := ModPatchCheck{Repo: repo}
 	if gameDir != "" {
-		if st, err := LoadState(gameDir); err == nil && st.ModPatchRepo == repo {
+		st, err := LoadState(gameDir)
+		if err != nil {
+			return res, fmt.Errorf("读取补丁状态失败: %w", err)
+		}
+		if st.ModPatchRepo == repo {
 			res.LocalVersion = st.ModPatchVersion
 			res.LocalUpdated = st.ModPatchUpdatedAt
 		}
 	}
 
 	// 1. 优先检查 GitHub Releases（manifest.json 或 .7z/.zip 附件）
-	if rel, err := netclient.FetchLatestRelease(ctx, client, repo); err == nil && rel != nil {
+	rel, err := netclient.FetchLatestRelease(ctx, client, repo)
+	if err != nil && !errors.Is(err, netclient.ErrNoPublishedRelease) {
+		return res, fmt.Errorf("查询补丁 Release 失败: %w", err)
+	}
+	if err == nil && rel != nil {
 		for _, a := range rel.Assets {
 			if strings.EqualFold(a.Name, "manifest.json") {
 				res.Mode = ModPatchManifest
@@ -99,14 +106,14 @@ func CheckModPatch(ctx context.Context, client *http.Client, repo, gameDir strin
 				// 已提供清单的 Release 以清单为准，失败时不能绕过验证去下载整包或分支。
 				if err != nil {
 					res.StatusNote = "Release 增量清单不可用: " + err.Error()
-					return res
+					return res, errors.New(res.StatusNote)
 				}
 				res.RemoteVersion = m.Version
 				res.Ready = true
 				res.manifest = m
 				res.UpToDate = isLocalModPatchClean(gameDir, m) && res.LocalVersion == m.Version
 				res.StatusNote = fmt.Sprintf("Release 逐文件增量就绪（共 %d 个文件，仅下载变化项）", len(m.Files))
-				return res
+				return res, nil
 			}
 		}
 
@@ -117,12 +124,16 @@ func CheckModPatch(ctx context.Context, client *http.Client, repo, gameDir strin
 			res.asset = &archAsset
 			res.UpToDate = res.LocalVersion != "" && res.LocalVersion == rel.TagName
 			res.StatusNote = fmt.Sprintf("Release 压缩包就绪 (%s)", archAsset.Name)
-			return res
+			return res, nil
 		}
 	}
 
 	// 2. 回退探测仓库默认分支 Git Tree（即使尚未发 Release，只要仓库中有 mods/ 或 config/ 即可增量拉取）
-	if treeManifest, commitSHA, terr := fetchRepoTreeManifest(ctx, client, repo); terr == nil && len(treeManifest.Files) > 0 {
+	treeManifest, commitSHA, terr := fetchRepoTreeManifest(ctx, client, repo)
+	if terr != nil {
+		return res, fmt.Errorf("查询补丁分支失败: %w", terr)
+	}
+	if len(treeManifest.Files) > 0 {
 		shortSHA := commitSHA
 		if len(shortSHA) > 8 {
 			shortSHA = shortSHA[:8]
@@ -133,157 +144,76 @@ func CheckModPatch(ctx context.Context, client *http.Client, repo, gameDir strin
 		res.manifest = treeManifest
 		res.UpToDate = isLocalModPatchClean(gameDir, treeManifest) && res.LocalVersion == shortSHA
 		res.StatusNote = fmt.Sprintf("分支树增量同步就绪 (%d 个文件)", len(treeManifest.Files))
-		return res
+		return res, nil
 	}
 
 	res.Ready = false
-	res.StatusNote = fmt.Sprintf("远端仓库 %s 暂未发布补丁资源或尚未公开", repo)
-	return res
+	res.StatusNote = fmt.Sprintf("远端仓库 %s 没有可同步的补丁文件", repo)
+	return res, nil
 }
 
-// SyncModPatch 执行 Mod/Config 增量补丁同步：
-//   - 对 mods/ 与 config/ 等文件基于文件名与哈希（SHA-256 / Git Blob SHA-1）进行比对，不一致或缺失时优先拉取远端覆盖；
-//   - 对本地 mods/*__yagp__.jar 后缀文件执行精确对齐，并迁移历史前缀命名；
-//   - approvedLegacyNames 仅允许接管本次向用户展示并确认的旧文件，替代文件同步成功后才删除。
-//
-// 清单/分支模式在全部下载校验完成后才安装；安装、删除或保存状态失败时可能已有部分变更。
-// 调用方必须串行操作同一实例；此函数不提供跨进程锁或整个实例的事务回滚。
-func SyncModPatch(
-	ctx context.Context,
-	proxyState proxy.State,
-	threads int,
-	check ModPatchCheck,
-	gameDir string,
-	excludeRootDocs bool,
-	approvedLegacyNames []string,
-	onProgress func(StageProgress),
-) (SyncStats, error) {
-	if !check.Ready {
-		return SyncStats{}, errors.New(check.StatusNote)
-	}
-	legacyNames, err := DetectLegacyMods(gameDir)
-	if err != nil {
-		return SyncStats{}, err
-	}
-	for _, name := range legacyNames {
-		if !slices.Contains(approvedLegacyNames, name) {
-			return SyncStats{}, fmt.Errorf("旧模组 %s 尚未确认接管，请重新确认后同步", name)
-		}
-	}
-
-	var stats SyncStats
-	st, err := LoadState(gameDir)
-	if err != nil {
-		return stats, fmt.Errorf("读取补丁状态失败: %w", err)
-	}
-
-	switch check.Mode {
-	case ModPatchManifest, ModPatchGitTree:
-		if check.manifest == nil {
-			return SyncStats{}, errors.New("缺少远端增量清单数据")
-		}
-		if check.Mode == ModPatchManifest {
-			if err := validateReleaseManifest(check.manifest); err != nil {
-				return stats, err
-			}
-		}
-		var remoteNames []string
-		for _, file := range check.manifest.Files {
-			if name, ok := extractManagedModName(normalizeArchivePath(file.Path)); ok {
-				remoteNames = append(remoteNames, name)
-			}
-		}
-		if _, err := legacyReplacements(legacyNames, remoteNames); err != nil {
-			return stats, err
-		}
-		stats, err = syncFromManifest(ctx, proxyState, threads, *check.manifest, gameDir, check.Mode == ModPatchManifest, onProgress)
-	case ModPatchArchive:
-		if check.asset == nil {
-			return SyncStats{}, errors.New("缺少远端补丁压缩包元数据")
-		}
-		stats, err = syncFromArchive(ctx, proxyState, threads, *check.asset, gameDir, excludeRootDocs, onProgress)
-	default:
-		return SyncStats{}, fmt.Errorf("未知的补丁同步模式: %s", check.Mode)
+// managedRemovalNames 同时核对实际文件身份，避免大小写不敏感文件系统上的别名被误删。
+func managedRemovalNames(root *instanceRoot, remote []string) ([]string, error) {
+	dir, err := root.open("mods")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
 	if err != nil {
-		return stats, err
-	}
-	if err := ctx.Err(); err != nil {
-		return stats, err
-	}
-	legacyRemoved, err := RemoveLegacyMods(ctx, gameDir, legacyNames, stats.ModFiles)
-	stats.LegacyRemoved = len(legacyRemoved)
-	if err != nil {
-		return stats, err
-	}
-
-	// 新受管文件安装成功后，再清理旧版本与历史前缀模组，防止重复加载。
-	if onProgress != nil {
-		onProgress(StageProgress{
-			Stage:       "cleanup",
-			Description: "正在核对受管模组并清理旧版本及历史前缀文件...",
-			Percent:     0.98,
-		})
-	}
-	removed, cerr := ReconcileManagedMods(ctx, gameDir, stats.ModFiles)
-	stats.Removed = len(removed)
-	if cerr != nil {
-		return stats, cerr
-	}
-
-	if err := ctx.Err(); err != nil {
-		return stats, err
-	}
-	st.ModPatchRepo = check.Repo
-	st.ModPatchVersion = check.RemoteVersion
-	st.ModPatchUpdatedAt = time.Now()
-	sort.Strings(stats.ModFiles)
-	st.ManagedMods = stats.ModFiles
-	if err := SaveState(gameDir, st); err != nil {
-		return stats, fmt.Errorf("保存补丁状态失败: %w", err)
-	}
-
-	return stats, nil
-}
-
-// ReconcileManagedMods 扫描 <gameDir>/mods 目录，移除不在远端名单中的后缀受管 jar 及历史前缀 jar。
-// 取消时停止后续删除，并返回此前已删除的文件名。
-func ReconcileManagedMods(ctx context.Context, gameDir string, remoteManagedNames []string) ([]string, error) {
-	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	modsDir := filepath.Join(gameDir, "mods")
-	entries, err := os.ReadDir(modsDir)
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
 		return nil, err
 	}
-
-	keep := make(map[string]struct{}, len(remoteManagedNames))
-	for _, name := range remoteManagedNames {
-		keep[name] = struct{}{}
+	actualNames := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		actualNames[entry.Name()] = true
 	}
-
-	var removed []string
-	for _, e := range entries {
-		if err := ctx.Err(); err != nil {
-			return removed, err
-		}
-		if e.IsDir() {
+	var names []string
+	for _, entry := range entries {
+		if entry.IsDir() {
 			continue
 		}
-		name := e.Name()
+		name := entry.Name()
 		_, managed := extractManagedModName("mods/" + name)
 		if !managed && !isLegacyManagedModName(name) {
 			continue
 		}
-		if _, ok := keep[name]; ok {
-			continue
+		keep := false
+		for _, candidate := range remote {
+			if candidate == name {
+				keep = true
+				break
+			}
+			if !actualNames[candidate] && strings.EqualFold(candidate, name) {
+				actual, aerr := root.stat("mods/" + name)
+				wanted, werr := root.stat("mods/" + candidate)
+				if aerr == nil && werr == nil && os.SameFile(actual, wanted) {
+					keep = true
+					break
+				}
+			}
 		}
-		if err := os.Remove(filepath.Join(modsDir, name)); err != nil {
-			return removed, fmt.Errorf("清理旧版受管模组 %s 失败: %w", name, err)
+		if !keep {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func removeManagedNames(ctx context.Context, root *instanceRoot, names []string) ([]string, error) {
+	var removed []string
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return removed, err
+		}
+		if err := root.checkWritableTarget("mods/" + name); err != nil {
+			return removed, err
+		}
+		if err := root.remove("mods/" + name); err != nil {
+			return removed, fmt.Errorf("清理受管模组 %s 失败: %w", name, err)
 		}
 		removed = append(removed, name)
 	}
@@ -297,20 +227,14 @@ func syncFromManifest(
 	proxyState proxy.State,
 	threads int,
 	manifest PatchManifest,
-	gameDir string,
+	root *instanceRoot,
 	verifySize bool,
 	onProgress func(StageProgress),
 ) (SyncStats, error) {
 	var stats SyncStats
-	destRootAbs, err := filepath.Abs(gameDir)
-	if err != nil {
-		return stats, err
-	}
-
 	type pendingItem struct {
-		entry      PatchManifestFile
-		targetPath string
-		existed    bool
+		entry   PatchManifestFile
+		existed bool
 	}
 	var toDownload []pendingItem
 
@@ -319,7 +243,7 @@ func syncFromManifest(
 		if rel == "" {
 			continue
 		}
-		targetPath, jerr := safeJoin(destRootAbs, rel)
+		targetPath, jerr := root.resolve(rel)
 		if jerr != nil {
 			return stats, jerr
 		}
@@ -327,19 +251,24 @@ func syncFromManifest(
 			stats.ModFiles = append(stats.ModFiles, modName)
 		}
 
-		matched, existed := matchesLocalHash(targetPath, item.SHA256, item.GitSHA)
+		matched, existed, matchErr := root.matches(rel, item.SHA256, item.GitSHA)
+		if matchErr != nil {
+			return stats, fmt.Errorf("检查文件 %s 失败: %w", rel, matchErr)
+		}
 		if matched && verifySize {
-			info, statErr := os.Stat(targetPath)
+			info, statErr := root.root.Stat(targetPath)
 			matched = statErr == nil && info.Size() == item.Size
 		}
 		if matched {
 			stats.Unchanged++
 			continue
 		}
+		if err := root.checkWritableTarget(rel); err != nil {
+			return stats, err
+		}
 		toDownload = append(toDownload, pendingItem{
-			entry:      item,
-			targetPath: targetPath,
-			existed:    existed,
+			entry:   item,
+			existed: existed,
 		})
 	}
 
@@ -348,11 +277,8 @@ func syncFromManifest(
 	if totalNeed == 0 {
 		return stats, nil
 	}
-	if err := os.MkdirAll(destRootAbs, 0o755); err != nil {
-		return stats, err
-	}
 	// 先暂存并校验全部下载，网络或校验失败时保留原有模组及配置。
-	stagingDir, err := os.MkdirTemp(destRootAbs, ".yagp-modpatch-*")
+	stagingDir, err := os.MkdirTemp("", "yagp-modpatch-*")
 	if err != nil {
 		return stats, err
 	}
@@ -374,7 +300,7 @@ func syncFromManifest(
 
 		stagedPath := filepath.Join(stagingDir, fmt.Sprint(i))
 		fileThreads := threads
-		if verifySize && task.entry.Size == 0 {
+		if task.entry.Size == 0 {
 			// 空配置没有首字节，Range 探测会被合规服务器以 HTTP 416 拒绝。
 			fileThreads = 1
 		}
@@ -423,12 +349,17 @@ func syncFromManifest(
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		// 所有下载已校验，但安装不构成事务；此前完成的文件替换不会回滚。
-		if err := os.MkdirAll(filepath.Dir(task.targetPath), 0o755); err != nil {
-			return stats, err
+		staged, err := os.Open(filepath.Join(stagingDir, fmt.Sprint(i)))
+		if err != nil {
+			return stats, fmt.Errorf("读取暂存文件 %s 失败: %w", task.entry.Path, err)
 		}
-		if err := os.Rename(filepath.Join(stagingDir, fmt.Sprint(i)), task.targetPath); err != nil {
-			return stats, fmt.Errorf("安装文件 %s 失败: %w", task.entry.Path, err)
+		_, installErr := root.writeStream(ctx, task.entry.Path, staged, false)
+		closeErr := staged.Close()
+		if installErr != nil {
+			return stats, fmt.Errorf("安装文件 %s 失败: %w", task.entry.Path, installErr)
+		}
+		if closeErr != nil {
+			return stats, closeErr
 		}
 		if task.existed {
 			stats.Updated++
@@ -440,125 +371,34 @@ func syncFromManifest(
 	return stats, nil
 }
 
-func syncFromArchive(
-	ctx context.Context,
-	proxyState proxy.State,
-	threads int,
-	asset netclient.ReleaseAsset,
-	gameDir string,
-	excludeRootDocs bool,
-	onProgress func(StageProgress),
-) (SyncStats, error) {
-	tmpDir, err := os.MkdirTemp("", "yagp-modpatch-*")
-	if err != nil {
-		return SyncStats{}, err
-	}
-	defer os.RemoveAll(tmpDir)
-
-	archivePath := filepath.Join(tmpDir, asset.Name)
-	err = netclient.DownloadAsset(ctx, proxyState, threads, asset, archivePath, func(p netclient.ProgressReport) {
-		if onProgress == nil {
-			return
-		}
-		var pct float64
-		if p.Total > 0 {
-			pct = float64(p.Downloaded) / float64(p.Total)
-		}
-		onProgress(StageProgress{
-			Stage:       "download",
-			Description: fmt.Sprintf("正在多线程下载补丁包 %s", asset.Name),
-			Percent:     pct,
-			BytesDone:   p.Downloaded,
-			BytesTotal:  p.Total,
-			BytesPerSec: p.BytesPerSec,
-			Threads:     p.Threads,
-		})
-	})
-	if err != nil {
-		return SyncStats{}, err
-	}
-
-	return ExtractArchive(ctx, archivePath, gameDir, ExtractOptions{
-		ExcludeRootDocs: excludeRootDocs,
-		IncrementalHash: true,
-		OnProgress: func(processed, total int, currentRel string) {
-			if onProgress == nil || total <= 0 {
-				return
-			}
-			if processed%10 != 0 && processed != total {
-				return
-			}
-			onProgress(StageProgress{
-				Stage:       "sync",
-				Description: fmt.Sprintf("增量比对覆盖 (%d/%d): %s", processed, total, currentRel),
-				Percent:     float64(processed) / float64(total),
-			})
-		},
-	})
-}
-
-func matchesLocalHash(localPath, remoteSHA256, remoteGitSHA string) (matched bool, existed bool) {
-	st, err := os.Stat(localPath)
-	if err != nil || st.IsDir() {
-		return false, false
-	}
-	if remoteSHA256 != "" {
-		cleanExpected := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(remoteSHA256)), "sha256:")
-		if actual, herr := FileSHA256(localPath); herr == nil && strings.EqualFold(actual, cleanExpected) {
-			return true, true
-		}
-		return false, true
-	}
-	if remoteGitSHA != "" {
-		if actualGit, herr := FileGitBlobSHA1(localPath); herr == nil && strings.EqualFold(actualGit, remoteGitSHA) {
-			return true, true
-		}
-		return false, true
-	}
-	return false, true
-}
-
 func isLocalModPatchClean(gameDir string, m *PatchManifest) bool {
 	if gameDir == "" || m == nil {
 		return false
 	}
-	destAbs, err := filepath.Abs(gameDir)
+	root, err := openInstanceRoot(gameDir)
 	if err != nil {
 		return false
 	}
-	remoteManaged := make(map[string]struct{})
+	defer root.root.Close()
+	root.modPatch = true
+	var remote []string
 	for _, f := range m.Files {
-		rel := normalizeArchivePath(f.Path)
-		if modName, ok := extractManagedModName(rel); ok {
-			remoteManaged[modName] = struct{}{}
+		if name, ok := extractManagedModName(f.Path); ok {
+			remote = append(remote, name)
 		}
-		target, err := safeJoin(destAbs, rel)
-		if err != nil {
-			return false
-		}
-		if ok, _ := matchesLocalHash(target, f.SHA256, f.GitSHA); !ok {
+		matched, _, err := root.matches(f.Path, f.SHA256, f.GitSHA)
+		if err != nil || !matched {
 			return false
 		}
 		if f.Size > 0 {
-			info, err := os.Stat(target)
+			info, err := root.stat(f.Path)
 			if err != nil || info.Size() != f.Size {
 				return false
 			}
 		}
 	}
-
-	entries, err := os.ReadDir(filepath.Join(gameDir, "mods"))
-	if err == nil {
-		for _, e := range entries {
-			_, managed := extractManagedModName("mods/" + e.Name())
-			if !e.IsDir() && (managed || isLegacyManagedModName(e.Name())) {
-				if _, ok := remoteManaged[e.Name()]; !ok {
-					return false
-				}
-			}
-		}
-	}
-	return true
+	names, err := managedRemovalNames(root, remote)
+	return err == nil && len(names) == 0
 }
 
 func fetchManifestAsset(ctx context.Context, client *http.Client, asset netclient.ReleaseAsset) (*PatchManifest, error) {
@@ -700,16 +540,12 @@ func fetchRepoTreeManifest(ctx context.Context, client *http.Client, repo string
 		if node.Type != "blob" {
 			continue
 		}
-		rel := normalizeArchivePath(node.Path)
-		top := strings.SplitN(rel, "/", 2)[0]
-		if _, ok := knownMCRootEntries[strings.ToLower(top)]; !ok {
-			continue
+		rel := node.Path
+		if err := validatePortablePath(rel); err != nil {
+			return nil, "", err
 		}
-		// 对 mods/ 目录，仅接管以 __yagp__.jar 结尾的模组。
-		if strings.EqualFold(top, "mods") {
-			if _, ok := extractManagedModName(rel); !ok {
-				continue
-			}
+		if !isPatchPayload(rel, false) {
+			continue
 		}
 		// 固定提交的 Raw 地址支持 Range，分片请求无需消耗 Contents API 配额。
 		rawURL := url.URL{Scheme: "https", Host: "raw.githubusercontent.com", Path: fmt.Sprintf("/%s/%s/%s", repo, commit.SHA, rel)}
@@ -719,6 +555,11 @@ func fetchRepoTreeManifest(ctx context.Context, client *http.Client, repo string
 			Size:   node.Size,
 			URL:    rawURL.String(),
 		})
+	}
+	if len(files) > 0 {
+		if err := validatePatchPaths(files); err != nil {
+			return nil, "", err
+		}
 	}
 	return &PatchManifest{
 		Version: commit.SHA,

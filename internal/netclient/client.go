@@ -27,9 +27,13 @@ import (
 )
 
 const (
-	minMultipartSize = 256 * 1024 // 小于 256 KiB 的小文件直接单流下载，避免多余握手开销
-	minChunkSize     = 256 * 1024 // 每个分片最小 256 KiB
+	minMultipartSize    = 256 * 1024 // 小于 256 KiB 的小文件直接单流下载，避免多余握手开销
+	minChunkSize        = 256 * 1024 // 每个分片最小 256 KiB
+	downloadIdleTimeout = 60 * time.Second
 )
+
+// ErrNoPublishedRelease 表示列表请求成功，但仓库没有公开发布的版本。
+var ErrNoPublishedRelease = errors.New("仓库暂无已发布的 Release")
 
 // ProgressReport 描述多线程下载过程中的实时进度快照。
 type ProgressReport struct {
@@ -53,8 +57,8 @@ type ReleaseAsset struct {
 	Name               string `json:"name"`
 	URL                string `json:"url"`                  // GitHub API 资源地址（支持 Accept: application/octet-stream）
 	BrowserDownloadURL string `json:"browser_download_url"` // 浏览器下载直链
-	Size               int64  `json:"size"`
-	Digest             string `json:"digest"` // 如 "sha256:15b1c3..."
+	Size               int64  `json:"size"`                 // -1 表示网页回退未提供准确大小，0 表示空附件
+	Digest             string `json:"digest"`               // 如 "sha256:15b1c3..."
 	ContentType        string `json:"content_type"`
 }
 
@@ -72,16 +76,8 @@ type ReleaseInfo struct {
 
 // NewHTTPClient 根据解析后的代理状态创建具有高并发连接池的 HTTP 客户端。
 func NewHTTPClient(state proxy.State, timeout time.Duration) *http.Client {
-	var proxyFunc func(*http.Request) (*url.URL, error)
-	if state.UsingProxy && state.ProxyURL != "" {
-		parsedProxy, err := url.Parse(state.ProxyURL)
-		if err == nil {
-			proxyFunc = http.ProxyURL(parsedProxy)
-		}
-	}
-
 	transport := &http.Transport{
-		Proxy: proxyFunc,
+		Proxy: func(req *http.Request) (*url.URL, error) { return state.ProxyForURL(req.URL) },
 		DialContext: (&net.Dialer{
 			Timeout:   12 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -157,15 +153,25 @@ func FetchLatestRelease(ctx context.Context, client *http.Client, repo string) (
 	if err == nil && rel != nil {
 		return rel, nil
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 
 	// 若触发 API 限流 (403/429) 或网络异常，直接走免 API 配额的 Web Release 解析通道
 	if status == http.StatusForbidden || status == http.StatusTooManyRequests || status == 0 {
 		if webRel, werr := fetchLatestReleaseViaWeb(ctx, client, repo); werr == nil && webRel != nil {
 			return webRel, nil
 		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
 			return nil, err
 		}
+	}
+	// 只有明确没有正式 latest 时才检查兼容的预发布列表，不能用其他版本掩盖查询失败。
+	if status != http.StatusNotFound {
+		return nil, err
 	}
 
 	listURL := fmt.Sprintf("https://api.github.com/repos/%s/releases?per_page=5", repo)
@@ -189,6 +195,9 @@ func FetchLatestRelease(ctx context.Context, client *http.Client, repo string) (
 			return webRel, nil
 		}
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, fmt.Errorf("仓库 %s 不存在或尚未发布任何 Release", repo)
 	}
@@ -200,12 +209,18 @@ func FetchLatestRelease(ctx context.Context, client *http.Client, repo string) (
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&list); err != nil {
 		return nil, fmt.Errorf("解析 Release 列表失败: %w", err)
 	}
+	if list == nil {
+		return nil, errors.New("Release 列表必须是 JSON 数组，不能是 null")
+	}
 	for i := range list {
 		if !list[i].Draft {
+			if strings.TrimSpace(list[i].TagName) == "" {
+				return nil, errors.New("Release 列表条目缺少标签")
+			}
 			return &list[i], nil
 		}
 	}
-	return nil, fmt.Errorf("仓库 %s 暂无已发布的 Release", repo)
+	return nil, fmt.Errorf("仓库 %s: %w", repo, ErrNoPublishedRelease)
 }
 
 var (
@@ -234,7 +249,11 @@ func fetchLatestReleaseViaWeb(ctx context.Context, baseClient *http.Client, repo
 	}
 	_ = resp.Body.Close()
 
-	loc := resp.Header.Get("Location")
+	location, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil || resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("仓库 %s 的最新 Release 重定向不可用", repo)
+	}
+	loc := location.EscapedPath()
 	const marker = "/releases/tag/"
 	idx := strings.Index(loc, marker)
 	if idx < 0 {
@@ -243,10 +262,10 @@ func fetchLatestReleaseViaWeb(ctx context.Context, baseClient *http.Client, repo
 	rawTag := loc[idx+len(marker):]
 	tag, uerr := url.PathUnescape(rawTag)
 	if uerr != nil || tag == "" {
-		tag = rawTag
+		return nil, fmt.Errorf("Release 标签编码无效")
 	}
 
-	assetsURL := fmt.Sprintf("https://github.com/%s/releases/expanded_assets/%s", repo, tag)
+	assetsURL := (&url.URL{Scheme: "https", Host: "github.com", Path: "/" + repo + "/releases/expanded_assets/" + tag}).String()
 	aReq, err := http.NewRequestWithContext(ctx, http.MethodGet, assetsURL, nil)
 	if err != nil {
 		return nil, err
@@ -274,7 +293,7 @@ func fetchLatestReleaseViaWeb(ctx context.Context, baseClient *http.Client, repo
 	return &ReleaseInfo{
 		TagName: tag,
 		Name:    tag,
-		HTMLURL: fmt.Sprintf("https://github.com/%s/releases/tag/%s", repo, tag),
+		HTMLURL: (&url.URL{Scheme: "https", Host: "github.com", Path: "/" + repo + "/releases/tag/" + tag}).String(),
 		Assets:  assets,
 	}, nil
 }
@@ -297,6 +316,7 @@ func parseExpandedAssetsHTML(html string) []ReleaseAsset {
 		digest := strings.ToLower(reAssetDigestHex.FindString(block))
 		assets = append(assets, ReleaseAsset{
 			Name:               name,
+			Size:               -1,
 			BrowserDownloadURL: "https://github.com" + href,
 			Digest:             digest,
 		})
@@ -324,6 +344,9 @@ func getReleaseJSON(ctx context.Context, client *http.Client, endpoint string) (
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&info); err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("解析 Release 元数据失败: %w", err)
 	}
+	if strings.TrimSpace(info.TagName) == "" || info.Draft {
+		return nil, resp.StatusCode, errors.New("Release 元数据缺少公开版本标签")
+	}
 	return &info, resp.StatusCode, nil
 }
 
@@ -344,11 +367,11 @@ func DownloadAsset(
 		accept string
 	}
 	var candidates []candidate
-	if asset.URL != "" {
-		candidates = append(candidates, candidate{url: asset.URL, accept: "application/octet-stream"})
-	}
 	if asset.BrowserDownloadURL != "" {
 		candidates = append(candidates, candidate{url: asset.BrowserDownloadURL, accept: "*/*"})
+	}
+	if asset.URL != "" && asset.URL != asset.BrowserDownloadURL {
+		candidates = append(candidates, candidate{url: asset.URL, accept: "application/octet-stream"})
 	}
 	if len(candidates) == 0 {
 		return errors.New("附件缺少可用的下载 URL")
@@ -386,7 +409,7 @@ func DownloadURL(
 	if strings.HasPrefix(rawURL, "https://api.github.com/repos/") && strings.Contains(rawURL, "/contents/") {
 		accept = "application/vnd.github.raw+json"
 	}
-	return downloadSmart(ctx, client, rawURL, accept, 0, threads, expectedSHA, destPath, onProgress)
+	return downloadSmart(ctx, client, rawURL, accept, -1, threads, expectedSHA, destPath, onProgress)
 }
 
 type rangeChunk struct {
@@ -416,13 +439,17 @@ func downloadSmart(
 		return err
 	}
 	setGitHubHeaders(probeReq, accept)
-	if threads > 1 {
+	if threads > 1 && knownSize != 0 {
 		probeReq.Header.Set("Range", "bytes=0-0")
 	}
 
-	resp, err := client.Do(probeReq)
+	resp, err := doDownloadRequest(client, probeReq, downloadIdleTimeout)
 	if err != nil {
 		return err
+	}
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && probeReq.Header.Get("Range") != "" && strings.TrimSpace(resp.Header.Get("Content-Range")) == "bytes */0" {
+		_ = resp.Body.Close()
+		return downloadSmart(ctx, client, targetURL, accept, 0, 1, expectedSHA, destPath, onProgress)
 	}
 
 	// 场景 A：服务端返回 200 OK（未启用 Range 或单线程模式），直接复用该响应体写入完成下载
@@ -453,7 +480,7 @@ func downloadSmart(
 
 		// 若总大小未知或过小，退回单流全量拉取最终 CDN URL
 		if totalSize < minMultipartSize || threads <= 1 {
-			return downloadSingleWithRetry(ctx, client, finalURL, totalSize, expectedSHA, destPath, onProgress)
+			return downloadSingleWithRetry(ctx, client, finalURL, accept, totalSize, expectedSHA, destPath, onProgress)
 		}
 
 		return downloadMultipart(ctx, client, finalURL, firstByte, totalSize, threads, expectedSHA, destPath, onProgress)
@@ -659,7 +686,7 @@ func fetchChunkOnce(
 	setGitHubHeaders(req, "*/*")
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", ch.start, ch.end))
 
-	resp, err := client.Do(req)
+	resp, err := doDownloadRequest(client, req, downloadIdleTimeout)
 	if err != nil {
 		return 0, err
 	}
@@ -732,7 +759,7 @@ func buildChunks(startOffset, totalSize int64, threads int) []rangeChunk {
 func downloadSingleWithRetry(
 	ctx context.Context,
 	client *http.Client,
-	targetURL string,
+	targetURL, accept string,
 	knownSize int64,
 	expectedSHA string,
 	destPath string,
@@ -747,8 +774,8 @@ func downloadSingleWithRetry(
 		if err != nil {
 			return err
 		}
-		setGitHubHeaders(req, "*/*")
-		resp, err := client.Do(req)
+		setGitHubHeaders(req, accept)
+		resp, err := doDownloadRequest(client, req, downloadIdleTimeout)
 		if err != nil {
 			lastErr = err
 			continue

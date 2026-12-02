@@ -22,7 +22,7 @@ func TestDirectModeRendersRedWarningAndForceUpdateIntercepts(t *testing.T) {
 	}
 
 	// 模拟收到强制升级消息，验证立即切入强制升级拦截界面
-	nextModel, _ := m.Update(appUpdateCheckMsg{
+	nextModel, _ := m.Update(appUpdateCheckMsg{generation: m.updateGeneration,
 		result: version.CheckResult{
 			CurrentVersion: "0.1.0",
 			Level:          version.UpdateForce,
@@ -65,11 +65,12 @@ func TestUpdatePolicyControlsNavigation(t *testing.T) {
 			cfg.ProxyMode = config.ProxyModeDirect
 			m := NewModel(cfg, filepath.Join(t.TempDir(), "config.json"))
 			m.screen = ScreenDashboard
+			m.confirmedDir.Valid = true
 			result, err := version.Evaluate(tc.current, manifest)
 			if err != nil || result.Level != tc.level {
 				t.Fatalf("policy result: %+v %v", result, err)
 			}
-			next, _ := m.Update(appUpdateCheckMsg{result: result})
+			next, _ := m.Update(appUpdateCheckMsg{generation: m.updateGeneration, result: result})
 			m = next.(Model)
 			if m.screen != tc.screen || m.updateLoading {
 				t.Fatalf("update screen=%v loading=%v", m.screen, m.updateLoading)

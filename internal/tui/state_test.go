@@ -1,0 +1,408 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/config"
+	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/gamedir"
+	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/netclient"
+	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/patcher"
+	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/version"
+	"github.com/atotto/clipboard"
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+)
+
+func readyTestModel(t *testing.T) Model {
+	t.Helper()
+	cfg := config.Default()
+	cfg.GameDir = t.TempDir()
+	cfg.ProxyMode = config.ProxyModeDirect
+	m := NewModel(cfg, filepath.Join(t.TempDir(), "config.json"))
+	m.confirmedDir = gamedir.Result{Valid: true, CleanedPath: cfg.GameDir, Kind: gamedir.KindGTNHVerified}
+	m.dirValidation = m.confirmedDir
+	m.screen = ScreenDashboard
+	m.initialUpdatePending = false
+	m.updateLoading = false
+	m.dirPending = false
+	return m
+}
+
+func TestInitialVersionCheckBlocksAllTaskEntries(t *testing.T) {
+	for _, action := range []int{0, 1, 2} {
+		m := readyTestModel(t)
+		m.initialUpdatePending = true
+		next, cmd := m.triggerDashboardAction(action)
+		if next.(Model).busy || cmd != nil {
+			t.Fatalf("action %d bypassed initial version check", action)
+		}
+	}
+	m := readyTestModel(t)
+	m.initialUpdatePending = true
+	next, _ := m.Update(appUpdateCheckMsg{generation: m.updateGeneration, err: errors.New("offline")})
+	if next.(Model).initialUpdatePending {
+		t.Fatal("failed version check must preserve offline fail-open policy")
+	}
+}
+
+func TestForceAndQuitWaitForWorkerCleanup(t *testing.T) {
+	for _, quit := range []bool{false, true} {
+		t.Run(map[bool]string{false: "force", true: "quit"}[quit], func(t *testing.T) {
+			m := readyTestModel(t)
+			started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			next, waitCmd := m.launchTask("translation", "apply", "test", func(ctx context.Context, _ func(patcher.StageProgress)) (taskDoneMsg, error) {
+				close(started)
+				<-ctx.Done()
+				close(canceled)
+				<-release
+				return taskDoneMsg{}, ctx.Err()
+			})
+			m = next.(Model)
+			<-started
+			var msg tea.Msg = appUpdateCheckMsg{generation: m.updateGeneration, result: version.CheckResult{Level: version.UpdateForce}}
+			if quit {
+				msg = tea.KeyMsg{Type: tea.KeyCtrlC}
+			}
+			next, cmd := m.Update(msg)
+			m = next.(Model)
+			<-canceled
+			if cmd != nil || !m.busy || m.screen == ScreenForceUpdate {
+				t.Fatal("must wait for cleanup before quit/force page")
+			}
+			close(release)
+			next, cmd = m.Update(waitCmd())
+			m = next.(Model)
+			if m.busy {
+				t.Fatal("worker completion did not end busy state")
+			}
+			if quit {
+				if cmd == nil {
+					t.Fatal("missing quit after cleanup")
+				}
+				if _, ok := cmd().(tea.QuitMsg); !ok {
+					t.Fatal("expected quit command")
+				}
+			} else if m.screen != ScreenForceUpdate {
+				t.Fatal("missing force screen after cleanup")
+			}
+		})
+	}
+}
+
+func TestPromptDefersWhileTaskRunsAndForceCanBeLifted(t *testing.T) {
+	m := readyTestModel(t)
+	m.busy = true
+	m.taskGeneration = 3
+	next, cmd := m.Update(appUpdateCheckMsg{generation: m.updateGeneration, result: version.CheckResult{Level: version.UpdatePrompt}})
+	m = next.(Model)
+	if cmd != nil || m.screen != ScreenDashboard || !m.pendingUpdatePrompt {
+		t.Fatal("prompt interrupted task")
+	}
+	next, _ = m.Update(taskDoneMsg{generation: 3, taskKind: "cleanup"})
+	m = next.(Model)
+	if m.screen != ScreenUpdateModal {
+		t.Fatal("prompt not shown after task")
+	}
+	next, _ = m.Update(appUpdateCheckMsg{generation: m.updateGeneration, result: version.CheckResult{Level: version.UpdateForce}})
+	m = next.(Model)
+	next, _ = m.Update(appUpdateCheckMsg{generation: m.updateGeneration, result: version.CheckResult{Level: version.UpdateNone}})
+	m = next.(Model)
+	if m.screen == ScreenForceUpdate {
+		t.Fatal("force policy removed but page remains locked")
+	}
+}
+
+func TestOldNetworkResponsesCannotOverwriteNewState(t *testing.T) {
+	m := readyTestModel(t)
+	m.updateGeneration = 4
+	m.probeGeneration = 4
+	m.remoteGeneration = 4
+	for _, msg := range []tea.Msg{
+		appUpdateCheckMsg{generation: 3, result: version.CheckResult{Level: version.UpdateForce}},
+		proxyProbeMsg{generation: 3, probe: netclient.ProbeResult{Reachable: true}},
+		remotePatchCheckMsg{generation: 3, translation: &patcher.TranslationCheck{LocalTag: "old-instance"}},
+	} {
+		next, _ := m.Update(msg)
+		m = next.(Model)
+	}
+	if m.forceRequired() || m.probeResult != nil || m.transCheck != nil {
+		t.Fatal("stale result overwrote current snapshot")
+	}
+}
+
+func TestStalePreparedResultClosesBeforeQuit(t *testing.T) {
+	m, p := preparedTestModel(t, false)
+	m.busy = false
+	m.taskGeneration = 9
+	next, cleanup := m.Update(taskDoneMsg{generation: 8, prepared: p})
+	m = next.(Model)
+	if cleanup == nil || m.pendingCleanup != 1 {
+		t.Fatal("stale resource must be closed")
+	}
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = next.(Model)
+	if cmd != nil {
+		t.Fatal("quit must wait for stale cleanup")
+	}
+	next, cmd = m.Update(cleanup())
+	m = next.(Model)
+	if m.pendingCleanup != 0 || cmd == nil {
+		t.Fatal("cleanup completion must release quit")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatal("expected quit")
+	}
+	if _, err := patcher.ApplyPreparedModPatch(context.Background(), p, nil, nil, nil); err == nil {
+		t.Fatal("stale plan still usable")
+	}
+}
+
+func TestSettingsSaveFailureDoesNotCommitOrClaimSuccess(t *testing.T) {
+	m := readyTestModel(t).openSettingsScreen()
+	m.cfgPath = t.TempDir()
+	m.editThreads = 16
+	before := m.cfg.DownloadThreads
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if m.cfg.DownloadThreads != before || m.screen != ScreenSettings || cmd != nil {
+		t.Fatal("failed save committed settings")
+	}
+	for _, entry := range m.logs {
+		if strings.Contains(entry.Message, "设置已保存") {
+			t.Fatal("failed save reported success")
+		}
+	}
+	if !strings.Contains(m.logs[len(m.logs)-1].Message, "设置未保存") {
+		t.Fatal("missing save error")
+	}
+}
+
+func TestDirectoryResultsBelongToInputAndConfirmation(t *testing.T) {
+	m := readyTestModel(t).openGameDirScreen()
+	m.dirInput.SetValue("first")
+	_ = m.scheduleDirectory(false, 0)
+	old := m.dirGeneration
+	m.dirInput.SetValue("second")
+	_ = m.scheduleDirectory(true, 0)
+	current := m.dirGeneration
+	next, _ := m.Update(dirValidationMsg{generation: old, result: gamedir.Result{Valid: true, CleanedPath: "first"}, confirm: true})
+	m = next.(Model)
+	if m.cfg.GameDir == "first" || m.screen != ScreenGameDir {
+		t.Fatal("old validation committed obsolete input")
+	}
+	dir := t.TempDir()
+	next, _ = m.Update(dirValidationMsg{generation: current, result: gamedir.Result{Valid: true, CleanedPath: dir}, confirm: true})
+	m = next.(Model)
+	if m.cfg.GameDir != dir || m.screen != ScreenDashboard || m.confirmedDir.CleanedPath != dir {
+		t.Fatal("confirmed current result not committed")
+	}
+	// View 使用缓存；即使路径并不存在，不能在渲染时重做校验改变返回提示。
+	m = m.openGameDirScreen()
+	m.confirmedDir.CleanedPath = filepath.Join(dir, "not-present")
+	if !strings.Contains(m.View(), "Esc 返回") {
+		t.Fatal("view did not use confirmed validation cache")
+	}
+}
+
+func TestDirectorySuggestionsSurviveSelectionAndScroll(t *testing.T) {
+	m := readyTestModel(t).openGameDirScreen()
+	m.dirInput.SetValue("outer")
+	next, _ := m.Update(dirValidationMsg{generation: m.dirGeneration, result: gamedir.Result{Suggestions: []string{"old-instance", "new-instance"}}})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = next.(Model)
+	if m.dirInput.Value() != "old-instance" {
+		t.Fatal("first suggestion not selected")
+	}
+	next, _ = m.Update(dirValidationMsg{generation: m.dirGeneration, result: gamedir.Result{Valid: true, CleanedPath: "old-instance"}})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = next.(Model)
+	if m.dirInput.Value() != "new-instance" {
+		t.Fatal("sibling suggestions were discarded")
+	}
+	m.dirCandidates = []string{"one", "two", "three", "four", "five", "six"}
+	m.dirCursor = 4
+	m.dirInput.SetValue("five")
+	if !strings.Contains(m.View(), "▸ five") || strings.Contains(m.View(), "  one") {
+		t.Fatal("candidate window did not follow cursor")
+	}
+}
+
+func TestClipboardMessagesReachAllInputs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix fake clipboard executable; Windows uses the same input-message routing")
+	}
+	dir := t.TempDir()
+	// clipboard 的 Unix 命令在包初始化时选择；覆盖所有候选，仅提供测试内容。
+	for _, name := range []string{"xclip", "xsel", "wl-paste", "termux-clipboard-get", "powershell.exe"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nprintf 'review-pasted-path\\r\\n'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	unsupported := clipboard.Unsupported
+	clipboard.Unsupported = false
+	t.Cleanup(func() { clipboard.Unsupported = unsupported })
+	paste := textinput.Paste()
+	control := textinput.New()
+	control.Focus()
+	control, _ = control.Update(paste)
+	if control.Value() != "review-pasted-path" {
+		t.Fatalf("clipboard fixture failed: %q", control.Value())
+	}
+	for _, field := range []int{-1, 1, 4} {
+		m := readyTestModel(t)
+		if field == -1 {
+			m = m.openGameDirScreen()
+			m.dirInput.SetValue("")
+		} else {
+			m = m.openSettingsScreen()
+			m.settingField = field
+			m.syncSettingsFocus()
+			m.customProxyInput.SetValue("")
+			m.modRepoInput.SetValue("")
+		}
+		next, _ := m.Update(paste)
+		m = next.(Model)
+		actual := m.dirInput.Value()
+		if field == 1 {
+			actual = m.customProxyInput.Value()
+		}
+		if field == 4 {
+			actual = m.modRepoInput.Value()
+		}
+		if actual != control.Value() {
+			t.Fatalf("field %d dropped paste: %q", field, actual)
+		}
+		if field == -1 && !m.dirPending {
+			t.Fatal("pasted directory must be validated")
+		}
+	}
+}
+
+func TestCompactLayoutsRemainVisibleAndBounded(t *testing.T) {
+	for _, size := range [][2]int{{80, 24}, {96, 28}} {
+		for _, screen := range []Screen{ScreenDashboard, ScreenSettings, ScreenGameDir} {
+			m := readyTestModel(t)
+			if screen == ScreenSettings {
+				m = m.openSettingsScreen()
+			}
+			if screen == ScreenGameDir {
+				m = m.openGameDirScreen()
+			}
+			next, _ := m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+			m = next.(Model)
+			for _, busy := range []bool{false, true} {
+				if busy && screen != ScreenDashboard {
+					continue
+				}
+				m.busy = busy
+				m.busyTitle = "下载补丁"
+				m.curProgress.Description = "正在下载"
+				view := m.View()
+				if lipgloss.Width(view) > m.width || lipgloss.Height(view) > m.height || strings.Contains(view, "请放大终端") {
+					t.Fatalf("screen %v busy %v at %v overflows (%dx%d):\n%s", screen, busy, size, lipgloss.Width(view), lipgloss.Height(view), view)
+				}
+				if busy && (!strings.Contains(view, "目标实例") || !strings.Contains(view, "Esc 取消任务")) {
+					t.Fatal("busy target/cancel hidden")
+				}
+			}
+		}
+	}
+}
+
+func TestLongConfirmationNeverApprovesHiddenList(t *testing.T) {
+	m, p := preparedTestModel(t, true)
+	next, _ := m.Update(taskDoneMsg{generation: m.taskGeneration, taskKind: "modpatch", prepared: p})
+	m = next.(Model)
+	m.legacyMods = []string{strings.Repeat("long-name-", 23) + "__yagp__.jar", strings.Repeat("另一个模组", 30) + "__yagp__.jar"}
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = next.(Model)
+	view := m.View()
+	if lipgloss.Width(view) > 80 || lipgloss.Height(view) > 24 {
+		t.Fatal("long confirmation exceeds terminal")
+	}
+	if strings.Contains(view, "请放大终端") {
+		next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+		if cmd != nil || next.(Model).prepared == nil {
+			t.Fatal("hidden list was approved")
+		}
+	}
+	// 超长单行无法完整展示时仍须关闭确认路径。
+	m.legacyMods = []string{strings.Repeat("非常长", 300)}
+	if !m.windowTooSmall() {
+		t.Fatal("fixture must exceed available space")
+	}
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	if cmd != nil || next.(Model).prepared == nil {
+		t.Fatal("overflow fallback invisibly approved deletion")
+	}
+}
+
+func TestCompleteErrorLogAndTinyViewport(t *testing.T) {
+	m := readyTestModel(t)
+	m.appendLog("err", strings.Repeat("long/path/", 30)+"ROOT_CAUSE_DISK_FULL")
+	m.screen = ScreenLogs
+	if !strings.Contains(strings.Join(m.fullLogLines(), ""), "ROOT_CAUSE_DISK_FULL") {
+		t.Fatal("full log lost error suffix")
+	}
+	for _, size := range [][2]int{{80, 24}, {20, 6}, {4, 2}} {
+		next, _ := m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+		m = next.(Model)
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnd})
+		m = next.(Model)
+		if view := m.View(); lipgloss.Width(view) > m.width || lipgloss.Height(view) > m.height {
+			t.Fatalf("logs exceed viewport %v", size)
+		}
+	}
+}
+
+func TestTranslationFetchFailureIsNotReportedAsApplied(t *testing.T) {
+	m := readyTestModel(t)
+	m.busy = true
+	m.taskGeneration = 2
+	next, _ := m.Update(taskDoneMsg{generation: 2, taskKind: "translation", transSt: &patcher.SyncStats{}, err: errors.New("release lookup failed")})
+	m = next.(Model)
+	for _, entry := range m.logs {
+		if entry.Level == "ok" {
+			t.Fatalf("failed lookup reported success: %s", entry.Message)
+		}
+	}
+}
+
+func TestUpgradePagesFitCompactTerminalWithLongChangelog(t *testing.T) {
+	for _, screen := range []Screen{ScreenForceUpdate, ScreenUpdateModal} {
+		m := readyTestModel(t)
+		m.screen = screen
+		m.updateResult = &version.CheckResult{Level: version.UpdateForce, Manifest: version.RemoteManifest{LatestVersion: "0.3.0", ForceVersion: "0.3.0", ReleaseURL: "https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/releases/tag/v0.3.0", Changelog: []string{strings.Repeat("详细更新说明", 50), "第二项", "第三项"}}}
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+		m = next.(Model)
+		view := m.View()
+		if strings.Contains(view, "请放大终端") || !strings.Contains(view, "下载") || lipgloss.Width(view) > 80 || lipgloss.Height(view) > 24 {
+			t.Fatalf("upgrade page %v overflows:\n%s", screen, view)
+		}
+	}
+}
+
+func TestPatchErrorsKeepManifestFailureDistinct(t *testing.T) {
+	m := readyTestModel(t)
+	m.modPatchErr = "invalid manifest"
+	m.modPatchCheck = patcher.ModPatchCheck{Mode: patcher.ModPatchManifest, StatusNote: "清单路径不合法"}
+	badge, _ := m.formatModPatchStatus()
+	if !strings.Contains(badge, "清单不可用") {
+		t.Fatal("manifest error lost specific status")
+	}
+	m.modPatchCheck = patcher.ModPatchCheck{}
+	badge, _ = m.formatModPatchStatus()
+	if !strings.Contains(badge, "查询失败") {
+		t.Fatal("network error mislabeled unconfigured")
+	}
+}

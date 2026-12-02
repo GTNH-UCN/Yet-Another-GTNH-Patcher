@@ -1,6 +1,13 @@
 package tui
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,129 +15,197 @@ import (
 
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/config"
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/gamedir"
+	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/patcher"
+	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/proxy"
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/version"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 )
 
-func legacyTestModel(t *testing.T) Model {
+type testRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f testRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// 通过真实准备接口生成名单，所有网络与文件仅限测试服务器和临时目录。
+func preparedTestModel(t *testing.T, clear bool) (Model, *patcher.PreparedModPatch) {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "mods"), 0o755); err != nil {
-		t.Fatal(err)
+	for _, sub := range []string{"mods", "config"} {
+		if err := os.Mkdir(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
-	for _, name := range []string{"ysmu-3.1.jar", "pico8-0.4.1.jar", "Custom.jar"} {
+	localNames := []string{"ysmu-3.1.jar", "Custom.jar"}
+	remotePath := "mods/ysmu-3.1__yagp__.jar"
+	if clear {
+		localNames = []string{"old__yagp__.jar", "__yagp__legacy.jar", "Custom.jar"}
+		remotePath = "config/new.cfg"
+	}
+	for _, name := range localNames {
 		if err := os.WriteFile(filepath.Join(dir, "mods", name), []byte("original"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return Model{
-		cfg: config.Default(), styles: DefaultStyles(), width: 96, height: 28,
-		dirValidation: gamedir.Result{Valid: true, CleanedPath: dir},
+	body := []byte("new")
+	hash := sha256.Sum256(body)
+	var base string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/releases/latest"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v1", "assets": []map[string]any{{"name": "manifest.json", "browser_download_url": base + "/manifest.json"}}})
+		case r.URL.Path == "/manifest.json":
+			_ = json.NewEncoder(w).Encode(patcher.PatchManifest{Version: "v1", Files: []patcher.PatchManifestFile{{Path: remotePath, SHA256: hex.EncodeToString(hash[:]), Size: int64(len(body)), URL: base + "/file"}}})
+		case r.URL.Path == "/file":
+			_, _ = w.Write(body)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	base = server.URL
+	serverURL, _ := url.Parse(base)
+	client := &http.Client{Transport: testRoundTrip(func(r *http.Request) (*http.Response, error) {
+		copy := r.Clone(r.Context())
+		u := *r.URL
+		u.Scheme, u.Host = serverURL.Scheme, serverURL.Host
+		copy.URL = &u
+		return http.DefaultTransport.RoundTrip(copy)
+	})}
+	check, err := patcher.CheckModPatch(context.Background(), client, "owner/repo", dir)
+	if err != nil {
+		t.Fatal(err)
 	}
+	prepared, err := patcher.PrepareModPatch(context.Background(), proxy.State{}, 1, check, dir, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = prepared.Close() })
+	cfg := config.Default()
+	cfg.GameDir = dir
+	cfg.ProxyMode = config.ProxyModeDirect
+	cfg.DownloadThreads = 1
+	m := NewModel(cfg, filepath.Join(t.TempDir(), "config.json"))
+	m.confirmedDir = gamedir.Result{Valid: true, CleanedPath: dir, Kind: gamedir.KindGTNHVerified}
+	m.dirValidation = m.confirmedDir
+	m.screen = ScreenDashboard
+	m.initialUpdatePending = false
+	m.updateLoading = false
+	m.dirPending = false
+	m.busy = true
+	m.taskGeneration = 1
+	return m, prepared
 }
 
-func TestLegacyConfirmationCancelsBothPatchActions(t *testing.T) {
-	for _, action := range []int{1, 2} {
-		for _, key := range []tea.KeyMsg{{Type: tea.KeyEnter}, {Type: tea.KeyEsc}, {Type: tea.KeyRunes, Runes: []rune("n")}} {
-			m := legacyTestModel(t)
-			next, cmd := m.triggerDashboardAction(action)
-			m = next.(Model)
-			if cmd != nil || m.busy || m.screen != ScreenLegacyMods || m.legacyContinue {
-				t.Fatalf("action %d must wait with cancel selected: %+v", action, m)
-			}
-			view := m.View()
-			for _, text := range []string{"检测到存在手动安装的附属Mod，将会删除Mod并由YAGP进行管理，是否继续？", "ysmu-3.1.jar", "pico8-0.4.1.jar"} {
-				// 样式可能按终端宽度折行，保留所需中文及完整文件名。
-				if !strings.Contains(strings.Join(strings.Fields(view), ""), strings.ReplaceAll(text, " ", "")) {
-					t.Fatalf("confirmation missing %q:\n%s", text, view)
+func finishTestTask(t *testing.T, m Model, cmd tea.Cmd) Model {
+	t.Helper()
+	for m.busy {
+		if cmd == nil {
+			t.Fatal("busy task has no completion command")
+		}
+		next, nextCmd := m.Update(cmd())
+		m, cmd = next.(Model), nextCmd
+	}
+	return m
+}
+
+func TestPreparedConfirmationCancelStopsWholeFlow(t *testing.T) {
+	for _, kind := range []string{"all", "modpatch"} {
+		for _, clear := range []bool{false, true} {
+			t.Run(kind+map[bool]string{false: "-legacy", true: "-clear"}[clear], func(t *testing.T) {
+				m, p := preparedTestModel(t, clear)
+				next, cmd := m.Update(taskDoneMsg{generation: m.taskGeneration, taskKind: kind, prepared: p})
+				m = next.(Model)
+				if cmd != nil || m.busy || m.screen != ScreenLegacyMods || m.legacyContinue {
+					t.Fatal("prepared flow must stop for default-cancel confirmation")
 				}
-			}
-			if strings.Contains(view, "Custom.jar") || lipgloss.Height(view) > m.height {
-				t.Fatalf("list must only show detected files and fit terminal (%d rows):\n%s", lipgloss.Height(view), view)
-			}
-			next, cmd = m.Update(key)
-			m = next.(Model)
-			if cmd != nil || m.busy || m.screen != ScreenDashboard || len(m.legacyMods) != 0 || m.legacyTask != "" {
-				t.Fatal("cancel must stop pending task and discard approval")
-			}
-			for _, name := range []string{"ysmu-3.1.jar", "pico8-0.4.1.jar", "Custom.jar"} {
-				b, err := os.ReadFile(filepath.Join(m.dirValidation.CleanedPath, "mods", name))
-				if err != nil || string(b) != "original" {
-					t.Fatalf("cancel altered %s: %q, %v", name, b, err)
+				if m.clearManaged != clear {
+					t.Fatal("incorrect confirmation type")
 				}
-			}
+				if strings.Contains(m.View(), "Custom.jar") || lipgloss.Height(m.View()) > m.height {
+					t.Fatal("confirmation must show exact bounded list")
+				}
+				names := append([]string(nil), m.legacyMods...)
+				next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+				m = next.(Model)
+				if !m.busy || m.prepared != nil {
+					t.Fatal("cancel must transfer prepared resource to cleanup worker")
+				}
+				m = finishTestTask(t, m, cmd)
+				if m.screen != ScreenDashboard {
+					t.Fatal("cancel must return to dashboard")
+				}
+				if _, err := os.Stat(filepath.Join(p.GameDir, patcher.StateFileName)); !os.IsNotExist(err) {
+					t.Fatal("cancel must not install translation or patch")
+				}
+				if _, err := patcher.ApplyPreparedModPatch(context.Background(), p, nil, nil, nil); err == nil {
+					t.Fatal("cancel must close plan")
+				}
+				for _, name := range names {
+					if _, err := os.Stat(filepath.Join(p.GameDir, "mods", name)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
 		}
 	}
 }
 
-func TestLegacyConfirmationRechecksChangedList(t *testing.T) {
-	m := legacyTestModel(t)
-	next, _ := m.startSyncModPatch(nil)
-	m = next.(Model)
-	if err := os.WriteFile(filepath.Join(m.dirValidation.CleanedPath, "mods", "msbf-v1.0.jar"), []byte("new old mod"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
-	m = next.(Model)
-	if cmd != nil || m.busy || m.screen != ScreenLegacyMods || len(m.legacyMods) != 3 || m.legacyContinue {
-		t.Fatal("newly detected mod must require a new confirmation before starting")
-	}
-	if !m.prepareLegacyMods("modpatch", m.legacyMods) {
-		t.Fatal("unchanged explicitly confirmed list should be accepted")
-	}
-}
-
-func TestLegacyListScrollAndUpdateModalPriority(t *testing.T) {
-	m := legacyTestModel(t)
-	m.height = 23
-	next, _ := m.startUpdateAll(nil)
-	m = next.(Model)
-	if !strings.Contains(m.View(), "pico8-0.4.1.jar") {
-		t.Fatal("first page must show sorted first filename")
-	}
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnd})
-	m = next.(Model)
-	if !strings.Contains(m.View(), "ysmu-3.1.jar") {
-		t.Fatal("last page must be reachable")
-	}
-	next, _ = m.Update(appUpdateCheckMsg{result: version.CheckResult{Level: version.UpdatePrompt}})
-	m = next.(Model)
-	if m.screen != ScreenUpdateModal {
-		t.Fatal("version prompt must retain priority")
-	}
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	m = next.(Model)
-	if m.screen != ScreenLegacyMods || m.legacyTask != "all" {
-		t.Fatal("closing version prompt must restore pending migration")
-	}
-	next, _ = m.Update(appUpdateCheckMsg{result: version.CheckResult{Level: version.UpdateForce}})
+func TestPreparedConfirmationAppliesExactClearList(t *testing.T) {
+	m, p := preparedTestModel(t, true)
+	next, _ := m.Update(taskDoneMsg{generation: m.taskGeneration, taskKind: "modpatch", prepared: p})
 	m = next.(Model)
 	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
 	m = next.(Model)
-	if cmd != nil || m.busy || m.screen != ScreenForceUpdate {
-		t.Fatal("force update must block migration confirmation")
+	m = finishTestTask(t, m, cmd)
+	for _, name := range p.ClearManagedNames {
+		if _, err := os.Stat(filepath.Join(p.GameDir, "mods", name)); !os.IsNotExist(err) {
+			t.Fatalf("approved file retained: %s", name)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(p.GameDir, "mods", "Custom.jar")); err != nil || string(got) != "original" {
+		t.Fatal("unmanaged file changed")
+	}
+	if got, err := os.ReadFile(filepath.Join(p.GameDir, "config", "new.cfg")); err != nil || string(got) != "new" {
+		t.Fatalf("patch not installed: %q %v", got, err)
 	}
 }
 
-func TestJMSyncLegacyAppearsInConfirmationAndCanBeCanceled(t *testing.T) {
-	m := legacyTestModel(t)
-	const name = "jmsync-build-5-main.1+32e22c89d4.jar"
-	path := filepath.Join(m.dirValidation.CleanedPath, "mods", name)
-	if err := os.WriteFile(path, []byte("manual jmsync"), 0o644); err != nil {
+func TestPreparedConfirmationChangedListFailsBeforeWrites(t *testing.T) {
+	m, p := preparedTestModel(t, false)
+	next, _ := m.Update(taskDoneMsg{generation: m.taskGeneration, taskKind: "modpatch", prepared: p})
+	m = next.(Model)
+	if err := os.WriteFile(filepath.Join(p.GameDir, "mods", "msbf-v1.0.jar"), []byte("new manual"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	next, cmd := m.startSyncModPatch(nil)
-	m = next.(Model)
-	if cmd != nil || m.screen != ScreenLegacyMods || !strings.Contains(m.View(), name) {
-		t.Fatal("manual JMSync must be listed before any patch starts")
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	m = finishTestTask(t, next.(Model), cmd)
+	if _, err := os.Stat(filepath.Join(p.GameDir, "mods", "ysmu-3.1__yagp__.jar")); !os.IsNotExist(err) {
+		t.Fatal("changed approval list must prevent installation")
 	}
-	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	m = next.(Model)
-	if cmd != nil || m.busy || m.screen != ScreenDashboard {
-		t.Fatal("canceling JMSync takeover must stop the patch")
+	if !strings.Contains(strings.Join(m.fullLogLines(), ""), "实例已变化") {
+		t.Fatal("missing actionable change error")
 	}
-	if got, err := os.ReadFile(path); err != nil || string(got) != "manual jmsync" {
-		t.Fatalf("cancel changed manual JMSync: %q, %v", got, err)
+}
+
+func TestPromptDefersAndForceCleansPreparedFlow(t *testing.T) {
+	m, p := preparedTestModel(t, false)
+	next, _ := m.Update(taskDoneMsg{generation: m.taskGeneration, taskKind: "all", prepared: p})
+	m = next.(Model)
+	next, cmd := m.Update(appUpdateCheckMsg{generation: m.updateGeneration, result: version.CheckResult{Level: version.UpdatePrompt}})
+	m = next.(Model)
+	if cmd != nil || m.screen != ScreenLegacyMods || !m.pendingUpdatePrompt {
+		t.Fatal("recommendation must not interrupt confirmation")
+	}
+	next, cmd = m.Update(appUpdateCheckMsg{generation: m.updateGeneration, result: version.CheckResult{Level: version.UpdateForce}})
+	m = next.(Model)
+	if !m.busy || m.prepared != nil || m.screen == ScreenForceUpdate {
+		t.Fatal("force screen must wait for resource cleanup")
+	}
+	m = finishTestTask(t, m, cmd)
+	if m.screen != ScreenForceUpdate {
+		t.Fatal("force screen missing after cleanup")
+	}
+	if _, err := patcher.ApplyPreparedModPatch(context.Background(), p, nil, nil, nil); err == nil {
+		t.Fatal("force must close plan")
 	}
 }

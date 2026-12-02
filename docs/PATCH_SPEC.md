@@ -101,7 +101,7 @@ jmsync-build-5-main.1+32e22c89d4.jar
 默认仓库为 [GTNH-UCN/GTNH2026-Patch](https://github.com/GTNH-UCN/GTNH2026-Patch)。客户端 `internal/patcher` 按以下优先级自动探测分发形态：
 
 #### 形态 A（最推荐）：GitHub Release 发布 `manifest.json` + 单文件附件
-适合大体积 Mod 频繁小幅更新。清单是当前版本 `mods/` 与 `config/` 的**完整快照**，不能只列本次变化的文件；客户端读取清单后，仅下载缺失或哈希不一致的文件：
+适合大体积 Mod 频繁小幅更新。清单是当前版本受管 Mod、配置与允许资源目录的**完整快照**，不能只列本次变化的文件；客户端读取清单后，仅下载缺失或哈希不一致的文件：
 
 ```json
 {
@@ -128,7 +128,7 @@ jmsync-build-5-main.1+32e22c89d4.jar
 字段与校验要求：
 
 - `version` 使用不可变 Release tag，如 `build-<run_number>-<run_attempt>`；客户端兼容旧清单缺少版本时使用 Release tag。
-- `files` 必须非空，至少包含一个后缀受管 Mod。`path` 是相对 `.minecraft` 的规范 `/` 路径，仅允许直属 `mods/*__yagp__.jar` 或递归的 `config/...`；禁止越界、反斜杠、Windows 保留名称、尾随空格/句点、大小写冲突和文件/父目录冲突。
+- `files` 必须非空；允许受管 Mod 集合为空，但此时本地全部受管 Mod 的清理必须经过独立确认。`path` 是相对 `.minecraft` 的规范 `/` 路径，仅允许直属 `mods/*__yagp__.jar`，以及递归的 `config/`、`scripts/`、`resources/`、`resourcepacks/`、`shaderpacks/` 文件；禁止越界、反斜杠、Windows 保留名称、尾随空格/句点、大小写冲突和文件/父目录冲突。
 - 每个文件必须声明内容的 64 个十六进制字符 `sha256`、非负字节数 `size` 和绝对 HTTP(S) `url`。零字节只允许对应空内容摘要；非空文件不能省略大小。可选 `git_sha` 若存在也会校验。
 - 附件名为 `file-<完整相对路径 UTF-8 的 SHA256>.bin`，与 `path` 一一对应；哈希的是路径，内容摘要单独存放在 `sha256`。附件名使用 ASCII，避免 `+`、中文和重复文件名的兼容问题。客户端仍按 `path` 安装为原始 jar/config 文件名。
 - 清单大小上限为 4 MiB。优先使用附件公开下载地址，失败再尝试附件 API；GitHub 提供附件摘要时同时校验清单自身 SHA-256。
@@ -143,4 +143,13 @@ jmsync-build-5-main.1+32e22c89d4.jar
 与 `Translation-of-GTNH` 打包方式一致，将 `mods/*__yagp__.jar`、`config/...`、`shaderpacks/...` 打包为一个 `.7z` 或 `.zip` 发布到 Release。客户端多线程拉取压缩包后，会在解压时逐文件校验本地 SHA-256（仅改写变化文件），并自动清理包外残留的旧版 `mods/*__yagp__.jar` 及旧前缀 `mods/__yagp__*.jar` 文件。
 
 #### 形态 C：直接推送到 GitHub 仓库默认分支（无需配置 Release）
-直接将 `mods/*__yagp__.jar` 与 `config/...` 提交在公开仓库默认分支即可。客户端先解析 HEAD 的提交及根树，拒绝截断的文件树；按 Git Blob SHA-1 比对差异，通过固定提交的 Raw URL 多线程下载变动文件，并在安装前校验 Git Blob SHA-1，避免混用不同提交及逐分片消耗 API 配额。
+直接将 `mods/*__yagp__.jar` 及六个允许目录内的配置、资源提交在公开仓库默认分支即可。客户端先解析 HEAD 的提交及根树，拒绝截断的文件树；按 Git Blob SHA-1 比对差异，通过固定提交的 Raw URL 多线程下载变动文件，并在安装前校验 Git Blob SHA-1，避免混用不同提交及逐分片消耗 API 配额。
+
+## 三、当前源码的同步边界与兼容性
+
+- 三种 Patch 分发模式的实际安装集合限于 `mods/config/scripts/resources/resourcepacks/shaderpacks`。`saves/journeymap/schematics` 不安装；显式清单越界时报错，分支/整包的非补丁资料跳过。汉化包保持其原有用途，不套用这六个资源目录。
+- 完整快照必须有有效文件；零受管 Mod 是合法的“移除全部受管 Mod”状态。客户端先列出确切后缀受管及历史前缀名单，默认取消。确认不覆盖普通手动 Mod；名单变化时必须重新检查，不能扩大清理范围。
+- Prepare 阶段固定快照、检查归档条目和替代关系、生成确认名单，不修改游戏文件。Apply 阶段重新检查实例与批准名单，再安装、清理和保存最新状态。一键更新先完成这些确认，再依次更新汉化和 Patch。
+- 实例内链接允许，越界链接拒绝；Patch 也拒绝通过内部链接写入 `saves/journeymap/schematics`，其他实例内共享资源目录可正常使用。只读文件不自动解除属性。最终替换使用同目录临时文件，失败不会先删除原文件；仍不承诺全实例回滚。
+- Release 查询错误不触发分支安装，只有确认没有发布资源或已取得的 Release 没有支持附件时才探测分支。只有预发布版本的仓库继续支持。
+- 0.2.0 客户端会拒绝包含新增资源目录或零受管 Mod 的 Release 清单。维护者使用这些能力前须安排客户端兼容性升级；本次源码修改不会自动更新独立补丁仓库或线上升级门槛。

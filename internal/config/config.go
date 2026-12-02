@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,12 +84,18 @@ func Load(path string) (Config, error) {
 		return Default(), err
 	}
 	cfg.Normalize()
+	if err := cfg.validateRepositories(); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
 }
 
 // Save 先写入同目录临时文件，再重命名替换偏好配置，内容为可读缩进的 UTF-8 JSON。
 func (c *Config) Save(path string) error {
 	c.Normalize()
+	if err := c.validateRepositories(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -103,6 +110,47 @@ func (c *Config) Save(path string) error {
 		return err
 	}
 	return os.Rename(tmpPath, path)
+}
+
+// NormalizeRepository 校验并规整 GitHub 的 owner/repo 标识；allowEmpty 表示允许停用该来源。
+// 不把完整 URL 当成仓库标识，避免错误配置在请求阶段被误报为仓库未发布。
+func NormalizeRepository(raw string, allowEmpty bool) (string, error) {
+	repo := strings.Trim(strings.TrimSpace(raw), "/")
+	if repo == "" && allowEmpty {
+		return "", nil
+	}
+	parts := strings.Split(repo, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || parts[1] == "." || parts[1] == ".." {
+		return "", errors.New("仓库地址须为 owner/repo 格式，不能填写完整 URL")
+	}
+	for i, part := range parts {
+		for _, c := range part {
+			if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || i == 1 && (c == '_' || c == '.') {
+				continue
+			}
+			return "", errors.New("仓库地址须为 owner/repo 格式，不能包含空格、查询参数或完整 URL")
+		}
+	}
+	return repo, nil
+}
+
+func (c *Config) validateRepositories() error {
+	for _, field := range []struct {
+		name       string
+		value      *string
+		allowEmpty bool
+	}{
+		{"app_repo", &c.AppRepo, false},
+		{"translation_repo", &c.TranslationRepo, false},
+		{"mod_patch_repo", &c.ModPatchRepo, true},
+	} {
+		value, err := NormalizeRepository(*field.value, field.allowEmpty)
+		if err != nil {
+			return fmt.Errorf("配置 %s 无效: %w", field.name, err)
+		}
+		*field.value = value
+	}
+	return nil
 }
 
 // Normalize 规整配置项并补齐空缺默认值。

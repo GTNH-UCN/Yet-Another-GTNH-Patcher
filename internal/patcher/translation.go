@@ -49,14 +49,14 @@ func CheckTranslation(ctx context.Context, client *http.Client, repo, gameDir st
 	check.Asset = asset
 
 	if gameDir != "" {
-		if st, serr := LoadState(gameDir); serr == nil {
-			check.LocalTag = st.TranslationTag
-			check.LocalUpdated = st.TranslationUpdatedAt
-			if st.TranslationTag != "" && st.TranslationTag == rel.TagName {
-				if asset.Digest == "" || st.TranslationDigest == "" || strings.EqualFold(st.TranslationDigest, asset.Digest) {
-					check.UpToDate = true
-				}
-			}
+		st, serr := LoadState(gameDir)
+		if serr != nil {
+			return check, fmt.Errorf("读取汉化状态失败: %w", serr)
+		}
+		check.LocalTag = st.TranslationTag
+		check.LocalUpdated = st.TranslationUpdatedAt
+		if st.TranslationTag != "" && st.TranslationTag == rel.TagName {
+			check.UpToDate = asset.Digest == "" || (st.TranslationDigest != "" && strings.EqualFold(st.TranslationDigest, asset.Digest))
 		}
 	}
 	return check, nil
@@ -72,13 +72,20 @@ func InstallTranslation(
 	excludeRootDocs bool,
 	onProgress func(StageProgress),
 ) (SyncStats, error) {
+	st, err := LoadState(gameDir)
+	if err != nil {
+		return SyncStats{}, fmt.Errorf("读取汉化状态失败: %w", err)
+	}
+	if err = ctx.Err(); err != nil {
+		return SyncStats{}, err
+	}
 	tmpDir, err := os.MkdirTemp("", "yagp-translation-*")
 	if err != nil {
 		return SyncStats{}, fmt.Errorf("创建临时下载目录失败: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
-	archivePath := filepath.Join(tmpDir, check.Asset.Name)
+	archivePath := filepath.Join(tmpDir, filepath.Base(check.Asset.Name))
 	if onProgress != nil {
 		onProgress(StageProgress{
 			Stage:       "download",
@@ -144,12 +151,16 @@ func InstallTranslation(
 		return stats, err
 	}
 
-	st, _ := LoadState(gameDir)
+	if err = ctx.Err(); err != nil {
+		return stats, err
+	}
 	st.TranslationTag = check.RemoteRelease.TagName
 	st.TranslationAsset = check.Asset.Name
 	st.TranslationDigest = check.Asset.Digest
 	st.TranslationUpdatedAt = time.Now()
-	_ = SaveState(gameDir, st)
+	if err = SaveState(gameDir, st); err != nil {
+		return stats, fmt.Errorf("保存汉化状态失败: %w", err)
+	}
 
 	return stats, nil
 }

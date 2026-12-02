@@ -10,7 +10,7 @@ import (
 )
 
 // validateReleaseManifest 在任何下载或清理前校验 Release 的完整文件清单。
-// 发布清单只管理 mods/config；路径在 Windows 上也必须唯一，避免写入同一目标。
+// 三种补丁模式共用六个目录范围；路径在 Windows 上也必须唯一，避免写入同一目标。
 func validateReleaseManifest(manifest *PatchManifest) error {
 	if strings.TrimSpace(manifest.Version) == "" {
 		return fmt.Errorf("补丁清单缺少版本号")
@@ -18,36 +18,11 @@ func validateReleaseManifest(manifest *PatchManifest) error {
 	if len(manifest.Files) == 0 {
 		return fmt.Errorf("补丁清单不包含任何文件，拒绝同步和清理")
 	}
-	paths := make(map[string]struct{}, len(manifest.Files))
-	modCount := 0
+	if err := validatePatchPaths(manifest.Files); err != nil {
+		return err
+	}
 	for _, file := range manifest.Files {
 		rel := file.Path
-		if err := validateRelPath(rel); err != nil {
-			return err
-		}
-		if path.Clean(rel) != rel || strings.ContainsRune(rel, '\\') {
-			return fmt.Errorf("补丁清单路径必须是规范的相对路径: %s", rel)
-		}
-		for _, segment := range strings.Split(rel, "/") {
-			if !isWindowsPathSegment(segment) {
-				return fmt.Errorf("补丁清单路径不兼容 Windows: %s", rel)
-			}
-		}
-		parts := strings.SplitN(rel, "/", 2)
-		if len(parts) != 2 || parts[1] == "" || (parts[0] != "mods" && parts[0] != "config") {
-			return fmt.Errorf("补丁清单只能包含 mods/config 文件: %s", rel)
-		}
-		if parts[0] == "mods" {
-			if _, ok := extractManagedModName(rel); !ok {
-				return fmt.Errorf("远端 Mod 不符合 __yagp__.jar 后缀规则: %s", rel)
-			}
-			modCount++
-		}
-		key := strings.ToLower(rel)
-		if _, exists := paths[key]; exists {
-			return fmt.Errorf("补丁清单存在重复或大小写冲突路径: %s", rel)
-		}
-		paths[key] = struct{}{}
 		if !isHexDigest(file.SHA256, 32) {
 			return fmt.Errorf("补丁文件缺少有效的 SHA-256: %s", rel)
 		}
@@ -66,16 +41,6 @@ func validateReleaseManifest(manifest *PatchManifest) error {
 		u, err := url.Parse(file.URL)
 		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Fragment != "" {
 			return fmt.Errorf("补丁文件缺少有效的 HTTP(S) 下载地址: %s", rel)
-		}
-	}
-	if modCount == 0 {
-		return fmt.Errorf("补丁清单至少需要一个受管 Mod，拒绝清空模组集合")
-	}
-	for rel := range paths {
-		for parent := path.Dir(rel); parent != "."; parent = path.Dir(parent) {
-			if _, exists := paths[parent]; exists {
-				return fmt.Errorf("补丁清单中的文件与目录路径冲突: %s", rel)
-			}
 		}
 	}
 	return nil
@@ -108,4 +73,76 @@ func isHexDigest(value string, bytes int) bool {
 	}
 	_, err := hex.DecodeString(value)
 	return err == nil
+}
+
+// patchRoots 是三种 Mod 补丁分发模式共同的业务写入范围；汉化不使用此限制。
+var patchRoots = map[string]struct{}{"mods": {}, "config": {}, "scripts": {}, "resources": {}, "resourcepacks": {}, "shaderpacks": {}}
+
+func validatePortablePath(rel string) error {
+	if err := validateRelPath(rel); err != nil {
+		return err
+	}
+	if path.Clean(rel) != rel || strings.ContainsRune(rel, '\\') {
+		return fmt.Errorf("补丁路径必须是规范的相对路径: %s", rel)
+	}
+	for _, segment := range strings.Split(rel, "/") {
+		if !isWindowsPathSegment(segment) {
+			return fmt.Errorf("补丁路径不兼容 Windows: %s", rel)
+		}
+	}
+	return nil
+}
+
+func isPatchPayload(rel string, isDir bool) bool {
+	parts := strings.SplitN(rel, "/", 2)
+	if _, ok := patchRoots[parts[0]]; !ok {
+		return false
+	}
+	if len(parts) == 1 {
+		return isDir
+	}
+	if parts[0] == "mods" {
+		if isDir {
+			return false
+		}
+		_, ok := extractManagedModName(rel)
+		return ok
+	}
+	return true
+}
+
+func validatePatchPaths(files []PatchManifestFile) error {
+	if len(files) == 0 {
+		return fmt.Errorf("补丁不包含任何文件，拒绝同步")
+	}
+	entries := make([]archiveEntry, 0, len(files))
+	for _, file := range files {
+		if err := validatePortablePath(file.Path); err != nil {
+			return err
+		}
+		if !isPatchPayload(file.Path, false) {
+			return fmt.Errorf("补丁文件不在允许范围或不符合受管命名: %s", file.Path)
+		}
+		entries = append(entries, archiveEntry{relPath: file.Path})
+	}
+	return validateArchivePaths(entries)
+}
+
+func validateArchivePaths(entries []archiveEntry) error {
+	paths := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		key := strings.ToLower(entry.relPath)
+		if _, exists := paths[key]; exists {
+			return fmt.Errorf("补丁存在重复或大小写冲突路径: %s", entry.relPath)
+		}
+		paths[key] = entry.isDir
+	}
+	for rel := range paths {
+		for parent := path.Dir(rel); parent != "."; parent = path.Dir(parent) {
+			if isDir, exists := paths[parent]; exists && !isDir {
+				return fmt.Errorf("补丁文件与目录路径冲突: %s", rel)
+			}
+		}
+	}
+	return nil
 }

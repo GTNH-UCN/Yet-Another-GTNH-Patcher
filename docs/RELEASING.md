@@ -40,9 +40,9 @@ git tag -a v0.2.0 -m "YAGP v0.2.0"
 git push origin refs/tags/v0.2.0
 ```
 
-`v*` 标签触发 `Release` 工作流：静态检查与竞态测试 → 提取版本 Changelog → 注入版本、提交号和构建时间 → 构建四平台文件 → 生成压缩包与 `SHA256SUMS.txt` → 发布 GitHub Release。任一步失败应先调查日志，不移动已公开标签或覆盖产物来隐藏失败。
+`v*` 标签触发 `Release` 工作流：静态检查与竞态测试 → 提取版本 Changelog → 注入版本、提交号和构建时间 → 构建四平台文件 → 生成压缩包与 `SHA256SUMS.txt` → 发布 GitHub Release；手动指定升级策略时，只有产物发布成功才更新 main 的版本策略与对应 Changelog，并在推送前运行版本校验。任一步失败应先调查日志，不移动已公开标签或覆盖产物来隐藏失败。
 
-仅推送 `main` 会触发 CI，不发布客户端。需要使用手动工作流时，在 GitHub Actions 的 `Release` 中填写同一版本标签；`version_policy=keep` 不修改 `version.json`，`optional/prompt/force` 会按策略提交并推送该文件到 `main`。手动执行构建的是所选工作流引用的提交，必须核实它与目标标签一致。
+仅推送 `main` 会触发 CI，不发布客户端。需要使用手动工作流时，在 GitHub Actions 的 `Release` 中填写同一版本标签；`version_policy=keep` 不修改 `version.json`，`optional/prompt/force` 在 Release 发布成功后按策略更新版本和当前更新日志，通过版本校验后再提交并推送到 `main`。发布失败不会提前公布强制升级门槛。手动执行构建的是所选工作流引用的提交，必须核实它与目标标签一致。
 
 ## 发布验收
 
@@ -53,3 +53,5 @@ git push origin refs/tags/v0.2.0
 - 查询公开 `version.json`，核对三档策略和下载页面；旧版升级提示应指向可下载的新 Release。
 
 更新客户端只替换可执行文件；不删除用户配置、`.yagp-state.json` 或游戏资源。补丁回滚需要玩家自己的实例备份，客户端 Release 不包含游戏文件备份。
+
+CI 与 Release 均运行 Windows 原生测试，覆盖链接、只读文件与大小写行为；Linux 执行竞态测试。CI 与 Release 都构建 Windows/Linux × amd64/arm64 四个目标。

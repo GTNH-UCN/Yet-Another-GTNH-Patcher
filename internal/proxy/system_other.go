@@ -4,6 +4,6 @@ package proxy
 
 import "net/url"
 
-func readOSProxy(_ *url.URL) (string, string) {
-	return "", ""
+func readOSProxy() (func(*url.URL) (*url.URL, error), string) {
+	return nil, ""
 }

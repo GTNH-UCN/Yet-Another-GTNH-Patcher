@@ -135,9 +135,9 @@ func TestYAGPManagedModsIncrementalSync(t *testing.T) {
 		manifest:      manifest,
 	}
 
-	stats, err := SyncModPatch(context.Background(), proxy.State{Mode: config.ProxyModeDirect}, 4, chk, gameDir, true, nil, nil)
+	stats, err := runModPatchTest(context.Background(), proxy.State{Mode: config.ProxyModeDirect}, 4, chk, gameDir, true, nil, nil)
 	if err != nil {
-		t.Fatalf("SyncModPatch failed: %v", err)
+		t.Fatalf("patch sync failed: %v", err)
 	}
 
 	if keepHits != 0 {

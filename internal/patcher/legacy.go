@@ -75,7 +75,7 @@ func legacyReplacements(confirmedNames, remoteManagedNames []string) (map[string
 }
 
 // DetectLegacyMods 检测游戏目录直属 mods 中可接管的旧模组，返回排序后的完整文件名。
-// 不跟随文件符号链接；mods 不存在时返回空列表，mods 为符号链接时返回错误。
+// 不跟随文件符号链接；允许 mods 指向实例内部目录，拒绝越出实例的链接。
 func DetectLegacyMods(gameDir string) ([]string, error) {
 	mods, err := openLegacyModsRoot(gameDir)
 	if err != nil {
@@ -143,6 +143,9 @@ func RemoveLegacyMods(ctx context.Context, gameDir string, confirmedNames, remot
 		if !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("拒绝删除非普通旧模组文件: %s", name)
 		}
+		if info.Mode().Perm()&0222 == 0 {
+			return nil, fmt.Errorf("待删除旧模组为只读: %s", name)
+		}
 		pending = append(pending, name)
 	}
 	sort.Strings(pending)
@@ -163,6 +166,9 @@ func RemoveLegacyMods(ctx context.Context, gameDir string, confirmedNames, remot
 		if !info.Mode().IsRegular() {
 			return removed, fmt.Errorf("旧模组 %s 已变为非普通文件，停止删除", name)
 		}
+		if info.Mode().Perm()&0222 == 0 {
+			return removed, fmt.Errorf("待删除旧模组为只读: %s", name)
+		}
 		if err := mods.Remove(name); err != nil {
 			return removed, fmt.Errorf("删除旧模组 %s 失败: %w", name, err)
 		}
@@ -172,36 +178,15 @@ func RemoveLegacyMods(ctx context.Context, gameDir string, confirmedNames, remot
 }
 
 func openLegacyModsRoot(gameDir string) (*os.Root, error) {
-	game, err := os.OpenRoot(gameDir)
+	game, err := openInstanceRoot(gameDir)
 	if err != nil {
 		return nil, err
 	}
-	defer game.Close()
-	info, err := game.Lstat("mods")
+	defer game.root.Close()
+	game.modPatch = true
+	resolved, err := game.resolve("mods")
 	if err != nil {
 		return nil, err
 	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("mods 必须是普通目录，不能是符号链接")
-	}
-	mods, err := game.OpenRoot("mods")
-	if err != nil {
-		return nil, err
-	}
-	// 以打开的目录句柄固定删除边界，并核对检查与打开期间目录没有发生替换。
-	dir, err := mods.Open(".")
-	if err != nil {
-		mods.Close()
-		return nil, err
-	}
-	openedInfo, err := dir.Stat()
-	dir.Close()
-	if err != nil || !os.SameFile(info, openedInfo) {
-		mods.Close()
-		if err != nil {
-			return nil, err
-		}
-		return nil, errors.New("mods 目录已发生变化，请重新检测")
-	}
-	return mods, nil
+	return game.root.OpenRoot(resolved)
 }
