@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "发布的语义化版本标签（例如 v0.1.0）"
+        required: true
+        default: "v0.1.0"
+        type: string
+      version_policy:
+        description: "是否同步更新 main 分支的 version.json 升级策略"
+        required: false
+        default: "keep"
+        type: choice
+        options:
+          - keep
+          - optional
+          - prompt
+          - force
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve version metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_TAG="${{ inputs.tag_name }}"
+          else
+            RAW_TAG="${GITHUB_REF_NAME}"
+          fi
+          CLEAN_VER="${RAW_TAG#v}"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          BUILD_TIME="$(TZ=Asia/Shanghai date '+%Y-%m-%d_%H:%M:%S_CST')"
+
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "commit=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+
+      - name: Run quality gate
+        run: |
+          go vet ./...
+          go test -v -race ./...
+
+      - name: Build multi-platform artifacts
+        run: |
+          mkdir -p dist
+          PKG="github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/version"
+          LDFLAGS="-s -w -X ${PKG}.Version=${{ steps.meta.outputs.version }} -X ${PKG}.Commit=${{ steps.meta.outputs.commit }} -X ${PKG}.BuildTime=${{ steps.meta.outputs.build_time }}"
+
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/yagp-windows-amd64.exe ./cmd/yagp
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/yagp-windows-arm64.exe ./cmd/yagp
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/yagp-linux-amd64 ./cmd/yagp
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/yagp-linux-arm64 ./cmd/yagp
+
+          (
+            cd dist
+            zip -9 yagp-${{ steps.meta.outputs.tag }}-windows-amd64.zip yagp-windows-amd64.exe
+            zip -9 yagp-${{ steps.meta.outputs.tag }}-windows-arm64.zip yagp-windows-arm64.exe
+            tar -czf yagp-${{ steps.meta.outputs.tag }}-linux-amd64.tar.gz yagp-linux-amd64
+            tar -czf yagp-${{ steps.meta.outputs.tag }}-linux-arm64.tar.gz yagp-linux-arm64
+            sha256sum yagp-windows-amd64.exe yagp-windows-arm64.exe yagp-linux-amd64 yagp-linux-arm64 *.zip *.tar.gz > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: Update version.json on main (when requested via workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.version_policy != 'keep'
+        run: |
+          git checkout main
+          git pull --ff-only origin main
+          python3 - << 'PY'
+          import json
+
+          ver = "${{ steps.meta.outputs.version }}"
+          policy = "${{ inputs.version_policy }}"
+          with open("version.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          data["latest_version"] = ver
+          if policy == "prompt":
+              data["prompt_version"] = ver
+          elif policy == "force":
+              data["prompt_version"] = ver
+              data["force_version"] = ver
+
+          data["release_url"] = "https://github.com/${{ github.repository }}/releases/tag/${{ steps.meta.outputs.tag }}"
+          with open("version.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+
+          if ! git diff --quiet version.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add version.json
+            git commit -m "chore(release): update version.json to ${{ steps.meta.outputs.tag }} (${{ inputs.version_policy }})"
+            git push origin main
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Yet-Another-GTNH-Patcher ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/yagp-windows-amd64.exe
+            dist/yagp-windows-arm64.exe
+            dist/yagp-linux-amd64
+            dist/yagp-linux-arm64
+            dist/*.zip
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

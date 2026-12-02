@@ -1,0 +1,28 @@
+# Changelog
+
+本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本 (SemVer 2.0.0)](https://semver.org/lang/zh-CN/) 规范。
+
+## [Unreleased]
+
+### Added
+- 默认接入 `GTNH-UCN/GTNH2026-Patch` 补丁仓库。
+- 为指定的 24 个手动安装附属 Mod 增加接管确认页，展示命中清单、支持滚动及取消，受管版本同步成功后才删除确认过的旧文件。
+
+### Changed
+- 受管 Mod 从 `__yagp__<文件名>.jar` 改为 `<文件名>__yagp__.jar`，避免前缀影响部分 Mod 加载；成功同步后自动清理旧前缀文件。
+- 手动安装接管名单新增 `jmsync-build-5-main.1+32e22c89d4.jar`，继续展示命中清单并要求确认，校验替代包后再接管。
+
+### Fixed
+- 分支模式固定提交 Raw 下载并校验 Git Blob SHA-1，拒绝截断文件树；清单及分支模式先暂存、校验全部下载，再安装文件。
+
+## [0.1.0] - 2026-12-01
+
+### Added
+- 基于 Go + Charmbracelet (`Bubble Tea` / `Lip Gloss` / `Bubbles`) 完全重写全屏交互式 TUI 客户端，单文件零外部运行时依赖（移除旧版内嵌 `aria2c.exe` / `7zr.exe` 方案），支持 Windows 与 Linux。
+- 默认读取系统代理（Windows 注册表 `Internet Settings` 及跨平台 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 环境变量），顶栏实时展示代理连接与延迟；**未使用代理（直连模式）时以醒目红色高亮警示**。
+- 启动自动检测仓库在线 `version.json`，支持**最新版本号 (`latest_version`) / 提示升级版本号 (`prompt_version`) / 强制升级版本号 (`force_version`)** 三级客户端版本管控。
+- 智能识别并校验 GTNH `.minecraft` 目录，兼容 Prism/MultiMC 实例与 PCL2/HMCL 开启版本隔离的场景（选到外层 `.minecraft` 时自动探测并支持一键切换到内层隔离版本目录）。
+- 原生多线程 `HTTP Range` 并发分片下载器（默认 8 线程，支持 1~32 线程可调、单分片失败独立重试与 SHA-256 完整性校验），并内置 GitHub API 匿名限流时的免配额 Web 解析回退通道。
+- 支持拉取并纯原生解压 [GTNH-UCN/Translation-of-GTNH](https://github.com/GTNH-UCN/Translation-of-GTNH) 最新 `.7z`/`.zip` 汉化包，默认自动过滤根目录说明文档（`看我.md`、`GTNH介绍.txt`）并支持基于 SHA-256 的幂等按需覆盖。
+- 内置 `__yagp__` 前缀模组与配置文件增量同步引擎（支持远端 `manifest.json`、Release 压缩包及分支 Git Tree 三种分发形态，远程哈希优先覆盖并自动清理过期的 `__yagp__*` 模组，绝不误删原包与玩家自加模组）。
+- 配置 GitHub Actions CI 自动验证与跨平台 Release 自动构建发布流水线。
