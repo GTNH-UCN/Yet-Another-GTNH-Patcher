@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/gamedir"
@@ -219,4 +220,77 @@ func (r *instanceRoot) remove(rel string) error {
 		return err
 	}
 	return r.root.Remove(resolved)
+}
+
+// removalEntries 记录将被移除的目录项；不能跟随最后一层链接，否则会把删链接误作删目标。
+func (r *instanceRoot) removalEntries(names []string) (map[string]string, error) {
+	entries := make(map[string]string, len(names))
+	for _, name := range names {
+		rel := "mods/" + name
+		resolved, err := gamedir.ResolveTarget(r.path, filepath.FromSlash(rel), false)
+		if err != nil {
+			return nil, err
+		}
+		entries[instancePathKey(resolved)] = rel
+	}
+	return entries, nil
+}
+
+func instancePathKey(rel string) string {
+	rel = filepath.Clean(rel)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(rel)
+	}
+	return rel
+}
+
+// checkRemovalDependency 检查保留文件及其文件链接链，不允许清理使它成为断链。
+// 只比较本次固定删除项，不尝试推导任意文件依赖或自动改写用户链接。
+func (r *instanceRoot) checkRemovalDependency(rel string, removals map[string]string) error {
+	if len(removals) == 0 {
+		return nil
+	}
+	if _, err := r.resolve(rel); err != nil {
+		return err
+	}
+	current, err := gamedir.ResolveTarget(r.path, filepath.FromSlash(rel), false)
+	if err != nil {
+		return err
+	}
+	visited := make(map[string]bool)
+	for {
+		key := instancePathKey(current)
+		if removed, exists := removals[key]; exists {
+			return fmt.Errorf("保留文件 %s 依赖待删除文件 %s，请先调整实例内链接", rel, removed)
+		}
+		if visited[key] {
+			return fmt.Errorf("文件 %s 的链接链在检查期间形成循环", rel)
+		}
+		visited[key] = true
+		info, err := r.root.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return nil
+		}
+		target, err := r.root.Readlink(current)
+		if err != nil {
+			return err
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(r.path, filepath.Dir(current), target)
+		}
+		relative, err := filepath.Rel(r.path, target)
+		if err != nil {
+			return err
+		}
+		current, err = gamedir.ResolveTarget(r.path, relative, false)
+		if err != nil {
+			return err
+		}
+	}
 }

@@ -118,15 +118,33 @@ func RemoveLegacyMods(ctx context.Context, gameDir string, confirmedNames, remot
 		return nil, err
 	}
 
-	mods, err := openLegacyModsRoot(gameDir)
+	game, err := openInstanceRoot(gameDir)
+	if err != nil {
+		return nil, err
+	}
+	defer game.root.Close()
+	game.modPatch = true
+	resolvedMods, err := game.resolve("mods")
+	if err != nil {
+		return nil, err
+	}
+	mods, err := game.root.OpenRoot(resolvedMods)
 	if err != nil {
 		return nil, err
 	}
 	defer mods.Close()
+	removals, err := game.removalEntries(confirmedNames)
+	if err != nil {
+		return nil, err
+	}
 
 	var pending []string
 	for name, replacementName := range replacements {
-		replacement, err := mods.Lstat(replacementName)
+		replacementPath := "mods/" + replacementName
+		if err := game.checkRemovalDependency(replacementPath, removals); err != nil {
+			return nil, err
+		}
+		replacement, err := game.stat(replacementPath)
 		if err != nil {
 			return nil, fmt.Errorf("检查旧模组 %s 的受管替代文件失败: %w", name, err)
 		}

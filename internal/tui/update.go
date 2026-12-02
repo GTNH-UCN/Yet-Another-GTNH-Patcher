@@ -75,6 +75,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.pendingUpdatePrompt = false
 			if m.screen == ScreenForceUpdate {
 				m.restoreScreen()
+			} else if m.screen == ScreenLogs && m.prevScreen == ScreenForceUpdate {
+				// 日志页可能在重查期间打开，返回时也不能恢复已解除的强制页。
+				m.prevScreen = ScreenDashboard
+				if !m.confirmedDir.Valid {
+					m.prevScreen = ScreenGameDir
+				}
 			}
 			if res.Level == version.UpdateOptional {
 				m.appendLog("info", "发现可用新版本 v"+res.Manifest.LatestVersion+"（按 u 查看）")

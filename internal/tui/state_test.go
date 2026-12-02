@@ -13,6 +13,7 @@ import (
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/gamedir"
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/netclient"
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/patcher"
+	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/proxy"
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/version"
 	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -404,5 +405,110 @@ func TestPatchErrorsKeepManifestFailureDistinct(t *testing.T) {
 	badge, _ = m.formatModPatchStatus()
 	if !strings.Contains(badge, "查询失败") {
 		t.Fatal("network error mislabeled unconfigured")
+	}
+}
+
+func TestCandidateWizardFitsActualHeightAndKeepsControls(t *testing.T) {
+	for _, size := range [][2]int{{80, 20}, {80, 24}, {96, 28}} {
+		for _, outer := range []bool{false, true} {
+			m := readyTestModel(t).openGameDirScreen()
+			m.dirCandidates = []string{"/games/one/.minecraft", "/games/two/.minecraft", "/games/three/.minecraft", "/games/four/.minecraft", "/games/five/.minecraft", "/games/six/.minecraft"}
+			m.dirCursor = 4
+			m.dirInput.SetValue(m.dirCandidates[4])
+			m.dirValidation = gamedir.Result{Valid: true, Kind: gamedir.KindGTNHVerified, Summary: "校验通过（标准 .minecraft 目录 · 命中 GregTech 配置、GTNH 核心模组）"}
+			if outer {
+				m.dirValidation = gamedir.Result{Kind: gamedir.KindLauncherOuter, Summary: "检测到开启了版本隔离，GTNH 本体位于 versions 子目录中，请按 Tab 定位到隔离目录", Suggestions: []string{m.dirCandidates[0]}}
+			}
+			next, _ := m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+			m = next.(Model)
+			view := m.View()
+			if m.windowTooSmall() || lipgloss.Width(view) > m.width || lipgloss.Height(view) > m.height || !strings.Contains(view, "▸ /games/five/.minecraft") {
+				t.Fatalf("candidate window at %v outer=%v did not fit or hid selection:\n%s", size, outer, view)
+			}
+			next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+			if cmd == nil || next.(Model).dirInput.Value() != m.dirCandidates[5] {
+				t.Fatalf("candidate navigation blocked at %v outer=%v", size, outer)
+			}
+			next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+			if cmd == nil || !next.(Model).dirPending {
+				t.Fatalf("directory confirmation blocked at %v outer=%v", size, outer)
+			}
+		}
+	}
+}
+
+func TestExpandedUpgradePagesFallBackToUsableCompactCard(t *testing.T) {
+	for _, screen := range []Screen{ScreenForceUpdate, ScreenUpdateModal} {
+		for _, size := range [][2]int{{96, 40}, {120, 50}} {
+			m := readyTestModel(t)
+			m.screen = screen
+			m.updateResult = &version.CheckResult{Level: version.UpdateForce, Manifest: version.RemoteManifest{LatestVersion: "0.3.0", ForceVersion: "0.3.0", ReleaseURL: "https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/releases/tag/v0.3.0", Changelog: []string{strings.Repeat("详细更新说明", 100), strings.Repeat("第二项说明", 100), strings.Repeat("第三项说明", 100)}}}
+			next, _ := m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+			m = next.(Model)
+			view := m.View()
+			if m.windowTooSmall() || lipgloss.Width(view) > m.width || lipgloss.Height(view) > m.height || !strings.Contains(view, "下载") {
+				t.Fatalf("expanded upgrade card %v at %v hid controls:\n%s", screen, size, view)
+			}
+			_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("o")})
+			if cmd == nil {
+				t.Fatalf("download key swallowed on screen %v at %v", screen, size)
+			}
+		}
+	}
+}
+
+func TestForceRequirementLiftedWhileReadingLogsUpdatesReturnTarget(t *testing.T) {
+	for _, level := range []version.UpdateLevel{version.UpdateNone, version.UpdateOptional} {
+		for _, validDir := range []bool{true, false} {
+			m := readyTestModel(t)
+			m.confirmedDir.Valid = validDir
+			next, _ := m.Update(appUpdateCheckMsg{generation: m.updateGeneration, result: version.CheckResult{Level: version.UpdateForce}})
+			m = next.(Model)
+			next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+			m = next.(Model)
+			next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("l")})
+			m = next.(Model)
+			next, _ = m.Update(appUpdateCheckMsg{generation: m.updateGeneration, result: version.CheckResult{Level: level}})
+			m = next.(Model)
+			if m.screen != ScreenLogs {
+				t.Fatal("policy update interrupted log reading")
+			}
+			next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+			m = next.(Model)
+			expected := ScreenDashboard
+			if !validDir {
+				expected = ScreenGameDir
+			}
+			if m.screen != expected {
+				t.Fatalf("removed force policy restored wrong screen: got %v want %v", m.screen, expected)
+			}
+		}
+	}
+}
+
+func TestLongProxyHeaderCannotLockSettings(t *testing.T) {
+	raw := "http://" + strings.Repeat("a", 50) + "." + strings.Repeat("b", 30) + ".example.com:7890"
+	for _, size := range [][2]int{{80, 24}, {96, 28}} {
+		for _, loading := range []bool{true, false} {
+			m := readyTestModel(t)
+			m.cfg.ProxyMode = config.ProxyModeCustom
+			m.cfg.CustomProxyURL = raw
+			m.proxyState = proxy.Resolve(config.ProxyModeCustom, raw)
+			if !m.proxyState.UsingProxy {
+				t.Fatal("fixture must be a valid proxy URL")
+			}
+			m.probeLoading = loading
+			m.probeResult = &netclient.ProbeResult{Reachable: false, ErrMessage: "offline"}
+			next, _ := m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+			m = next.(Model)
+			if view := m.View(); m.windowTooSmall() || lipgloss.Width(view) > m.width || lipgloss.Height(view) > m.height {
+				t.Fatalf("long proxy header overflows %v:\n%s", size, view)
+			}
+			next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+			m = next.(Model)
+			if m.screen != ScreenSettings || m.customProxyInput.Value() != raw || m.windowTooSmall() {
+				t.Fatal("long proxy must remain editable in settings")
+			}
+		}
 	}
 }

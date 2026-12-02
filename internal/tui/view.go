@@ -58,6 +58,19 @@ func (m Model) renderMainContent() string {
 	return m.styles.AppFrame.Render(lipgloss.JoinVertical(lipgloss.Left, sections...))
 }
 
+// 卡片高度扣除固定区域后再分配，避免候选项或长更新说明把操作键挤出视图。
+func (m Model) availableBodyHeight() int {
+	width := m.cardWidth()
+	used := m.styles.AppFrame.GetVerticalFrameSize() + lipgloss.Height(m.renderHeader(width)) + lipgloss.Height(m.renderFooter())
+	if !m.proxyState.UsingProxy {
+		used++
+	}
+	if m.screen != ScreenLegacyMods && m.screen != ScreenForceUpdate && m.screen != ScreenUpdateModal {
+		used += lipgloss.Height(m.renderLogs(width))
+	}
+	return max(0, m.height-used)
+}
+
 func (m Model) compact() bool { return m.height < 40 || m.width < 90 }
 
 func (m Model) renderSmallWindow() string {
@@ -118,6 +131,9 @@ func (m Model) renderHeader(width int) string {
 		right = m.styles.ProxyDirectRed.Render(detail)
 	}
 
+	// 代理主机名和版本标签可能很长；顶栏不能锁住进入设置的操作。
+	left = ansi.Truncate(left, width, "…")
+	right = ansi.Truncate(right, width, "…")
 	gap := width - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 1 {
 		return left + "\n" + right
@@ -221,29 +237,49 @@ func (m Model) renderGameDirWizard(width int) string {
 		lines = append(lines, m.styles.ErrorText.Render("✗ "+v.Summary))
 	}
 
-	if len(m.dirCandidates) > 0 {
-		lines = append(lines, "")
-		lines = append(lines, m.styles.Label.Render("候选实例（Tab / ↑ / ↓ 选择）："))
-		start := max(0, m.dirCursor-3)
-		end := min(start+4, len(m.dirCandidates))
-		for i := start; i < end; i++ {
-			prefix, style := "  ", m.styles.Muted
-			if i == m.dirCursor {
-				prefix, style = "▸ ", m.styles.Value
-			}
-			lines = append(lines, style.Render(prefix+truncateMiddle(m.dirCandidates[i], inner-4)))
-		}
-		lines = append(lines, m.styles.Muted.Render(fmt.Sprintf("显示 %d–%d / %d", start+1, end, len(m.dirCandidates))))
-	}
-
-	lines = append(lines, "")
 	hint := "Enter 确认 · Tab/↑/↓ 选择候选"
 	if m.confirmedDir.Valid {
 		hint += " · Esc 返回"
 	}
-	lines = append(lines, m.styles.Muted.Render(hint))
-
-	return m.styles.CardFocused.Width(width - 2).Render(strings.Join(lines, "\n"))
+	// 小窗口移除装饰空行，再按卡片的实际折行高度收缩候选窗口。
+	if m.compact() {
+		compactLines := make([]string, 0, len(lines))
+		for _, line := range lines {
+			if line != "" {
+				compactLines = append(compactLines, line)
+			}
+		}
+		lines = compactLines
+	}
+	limit := min(4, len(m.dirCandidates))
+	for {
+		content := append([]string(nil), lines...)
+		if limit > 0 {
+			if !m.compact() {
+				content = append(content, "")
+			}
+			content = append(content, m.styles.Label.Render("候选实例（Tab / ↑ / ↓ 选择）："))
+			start := max(0, m.dirCursor-limit+1)
+			end := min(start+limit, len(m.dirCandidates))
+			for i := start; i < end; i++ {
+				prefix, style := "  ", m.styles.Muted
+				if i == m.dirCursor {
+					prefix, style = "▸ ", m.styles.Value
+				}
+				content = append(content, style.Render(prefix+truncateMiddle(m.dirCandidates[i], inner-4)))
+			}
+			content = append(content, m.styles.Muted.Render(fmt.Sprintf("显示 %d–%d / %d", start+1, end, len(m.dirCandidates))))
+		}
+		if !m.compact() {
+			content = append(content, "")
+		}
+		content = append(content, m.styles.Muted.Render(hint))
+		card := m.styles.CardFocused.Width(width - 2).Render(strings.Join(content, "\n"))
+		if limit <= 1 || lipgloss.Height(card) <= m.availableBodyHeight() {
+			return card
+		}
+		limit--
+	}
 }
 
 func (m Model) renderSettings(width int) string {
@@ -358,7 +394,11 @@ func (m Model) renderForceUpdate(width int) string {
 	}
 	lines = append(lines, "")
 	lines = append(lines, m.styles.Muted.Render("Enter/o 下载 · r 重试检测 · q 退出"))
-	return m.styles.CardDanger.Width(width - 2).Render(strings.Join(lines, "\n"))
+	card := m.styles.CardDanger.Width(width - 2).Render(strings.Join(lines, "\n"))
+	if lipgloss.Height(card) > m.availableBodyHeight() {
+		return m.renderCompactUpdate(width, true)
+	}
+	return card
 }
 
 func (m Model) renderUpdateModal(width int) string {
@@ -402,7 +442,11 @@ func (m Model) renderUpdateModal(width int) string {
 	}
 	lines = append(lines, "")
 	lines = append(lines, m.styles.Muted.Render("o 打开下载页面 · Enter/Esc 继续使用"))
-	return m.styles.CardWarning.Width(width - 2).Render(strings.Join(lines, "\n"))
+	card := m.styles.CardWarning.Width(width - 2).Render(strings.Join(lines, "\n"))
+	if lipgloss.Height(card) > m.availableBodyHeight() {
+		return m.renderCompactUpdate(width, false)
+	}
+	return card
 }
 
 func (m Model) renderCompactUpdate(width int, force bool) string {

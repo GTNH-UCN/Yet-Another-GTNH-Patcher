@@ -166,7 +166,37 @@ func PrepareModPatch(ctx context.Context, proxyState proxy.State, threads int, c
 	return p, nil
 }
 
+// checkRemovalDependencies 在准备及删除前分别检查，防止保留文件依赖将被清理的链接项。
+func (p *PreparedModPatch) checkRemovalDependencies() error {
+	removals, err := p.root.removalEntries(append(slices.Clone(p.removalNames), p.legacyNames...))
+	if err != nil {
+		return err
+	}
+	if len(removals) == 0 {
+		return nil
+	}
+	if p.check.Mode == ModPatchArchive {
+		for _, entry := range p.archiveEntries {
+			if !entry.isDir && !entry.skipped {
+				if err := p.root.checkRemovalDependency(entry.relPath, removals); err != nil {
+					return err
+				}
+			}
+		}
+	} else {
+		for _, file := range p.check.manifest.Files {
+			if err := p.root.checkRemovalDependency(file.Path, removals); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (p *PreparedModPatch) preflight(ctx context.Context) error {
+	if err := p.checkRemovalDependencies(); err != nil {
+		return err
+	}
 	if p.check.Mode == ModPatchArchive {
 		if err := preflightArchiveTargets(ctx, p.root, p.archiveEntries, true); err != nil {
 			return err
@@ -284,6 +314,9 @@ func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, approvedLeg
 	}
 	if !sameNames(current, p.removalNames) {
 		return stats, errors.New("实例已变化，请重新确认受管模组清理名单")
+	}
+	if err = p.checkRemovalDependencies(); err != nil {
+		return stats, err
 	}
 	removedLegacy, err := RemoveLegacyMods(ctx, p.root.path, p.legacyNames, p.remoteNames)
 	stats.LegacyRemoved = len(removedLegacy)

@@ -140,7 +140,7 @@ func TestRemoveLegacyModsCanceled(t *testing.T) {
 	}
 }
 
-func TestRemoveLegacyModsRejectsSymlinkReplacement(t *testing.T) {
+func TestRemoveLegacyModsRejectsReplacementDependingOnLegacyFile(t *testing.T) {
 	gameDir := t.TempDir()
 	mods := filepath.Join(gameDir, "mods")
 	if err := os.Mkdir(mods, 0o755); err != nil {
