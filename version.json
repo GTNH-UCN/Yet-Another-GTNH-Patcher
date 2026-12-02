@@ -1,12 +1,12 @@
 {
-  "latest_version": "0.2.0",
-  "prompt_version": "0.2.0",
-  "force_version": "0.1.0",
-  "release_url": "https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/releases/latest",
+  "latest_version": "1.0.0",
+  "prompt_version": "1.0.0",
+  "force_version": "1.0.0",
+  "release_url": "https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/releases/tag/v1.0.0",
   "changelog": [
-    "补丁 Release 支持完整清单与逐文件下载，仅更新缺失或变化的文件",
-    "同一补丁版本下也会检测并修复本地文件损坏",
-    "下载文件校验 SHA-256 与大小，全部通过后才开始安装，下载失败时保留原文件",
-    "受管 Mod 使用 __yagp__.jar 后缀，兼容旧前缀迁移与 24 个手动附属 Mod 接管"
+    "恢复卡片式界面；主菜单 1 一键更新、2 汉化、3 Patch",
+    "更新前完成补丁预检与确认，修复旧 Mod 清理和内部链接处理",
+    "修复下载、代理、版本检测及配置和状态保存问题",
+    "改善目录选择、粘贴、取消任务和退出清理体验"
   ]
 }
