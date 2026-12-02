@@ -22,6 +22,8 @@
   - 自动拉取 [GTNH-UCN/Translation-of-GTNH](https://github.com/GTNH-UCN/Translation-of-GTNH) 最新 Release（原生解码 `.7z` / `.zip`），默认过滤根目录说明文件（`看我.md`、`GTNH介绍.txt`），并基于 `SHA-256` 跳过未变更文件的重复磁盘写入。
 - **`__yagp__` 模组与配置增量同步**：
   - 默认从 [GTNH-UCN/GTNH2026-Patch](https://github.com/GTNH-UCN/GTNH2026-Patch) 获取补丁，支持仓库默认分支及 Release 分发；根据文件名与哈希增量更新 `mods/*__yagp__.jar` 和配置（标记位于 `.jar` 扩展名前，如 `ysmu-3.1__yagp__.jar`）。
+  - 优先读取 Release 的 `manifest.json`，仅下载缺失或变化的单个文件，并校验 SHA-256 和大小；再次同步未变化的实例不下载文件内容，同一 Release 下的本地损坏也会检测并修复。全部下载校验通过后才开始安装。
+  - Release 已提供清单但清单损坏、下载失败或内容不合法时，明确显示“清单不可用”并停止；没有清单的旧 Release 仍兼容整包下载。
   - 检测到指定的 24 个旧版手动安装附属 Mod 时，列出实际命中文件并请求接管确认。默认选中取消；只有确认且受管版本安装成功后，才删除对应旧文件。名单包含 `jmsync-build-5-main.1+32e22c89d4.jar`，其他 Mod 保留。
   - 旧版 `mods/__yagp__*.jar` 前缀文件会在后缀补丁成功同步后自动清理，避免新旧受管文件重复加载。
 - **客户端在线三级版本管控**：

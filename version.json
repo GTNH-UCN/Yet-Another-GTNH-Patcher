@@ -1,13 +1,12 @@
 {
-  "latest_version": "0.1.0",
-  "prompt_version": "0.1.0",
+  "latest_version": "0.2.0",
+  "prompt_version": "0.2.0",
   "force_version": "0.1.0",
   "release_url": "https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/releases/latest",
   "changelog": [
-    "全新重写的全屏交互式 TUI 界面（支持 Windows 与 Linux）",
-    "内置系统代理自动识别，未使用代理直连时顶栏红色高亮提醒",
-    "智能识别并校验 GTNH .minecraft 目录及 PCL2/HMCL 版本隔离目录",
-    "纯原生流式下载与 7z/zip 解压汉化包，默认过滤根目录说明文件",
-    "内置 __yagp__ 后缀 Mod 与 Config 增量同步引擎，兼容旧前缀迁移与 24 个手动附属 Mod 接管"
+    "补丁 Release 支持完整清单与逐文件下载，仅更新缺失或变化的文件",
+    "同一补丁版本下也会检测并修复本地文件损坏",
+    "下载文件校验 SHA-256 与大小，全部通过后才开始安装，下载失败时保留原文件",
+    "受管 Mod 使用 __yagp__.jar 后缀，兼容旧前缀迁移与 24 个手动附属 Mod 接管"
   ]
 }

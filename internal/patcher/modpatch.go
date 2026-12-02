@@ -2,6 +2,8 @@ package patcher
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -84,19 +86,25 @@ func CheckModPatch(ctx context.Context, client *http.Client, repo, gameDir strin
 	if rel, err := netclient.FetchLatestRelease(ctx, client, repo); err == nil && rel != nil {
 		for _, a := range rel.Assets {
 			if strings.EqualFold(a.Name, "manifest.json") {
-				if m, merr := fetchManifestAsset(ctx, client, a); merr == nil {
-					ver := m.Version
-					if ver == "" {
-						ver = rel.TagName
+				res.Mode = ModPatchManifest
+				res.RemoteVersion = rel.TagName
+				m, err := fetchManifestAsset(ctx, client, a)
+				if err == nil {
+					if m.Version == "" {
+						m.Version = rel.TagName
 					}
-					res.Mode = ModPatchManifest
-					res.RemoteVersion = ver
-					res.Ready = true
-					res.manifest = m
-					res.UpToDate = isLocalModPatchClean(gameDir, m) && res.LocalVersion == ver
-					res.StatusNote = fmt.Sprintf("增量清单就绪（共 %d 个受管文件）", len(m.Files))
+					err = validateReleaseManifest(m)
+				}
+				if err != nil {
+					res.StatusNote = "Release 增量清单不可用: " + err.Error()
 					return res
 				}
+				res.RemoteVersion = m.Version
+				res.Ready = true
+				res.manifest = m
+				res.UpToDate = isLocalModPatchClean(gameDir, m) && res.LocalVersion == m.Version
+				res.StatusNote = fmt.Sprintf("Release 逐文件增量就绪（共 %d 个文件，仅下载变化项）", len(m.Files))
+				return res
 			}
 		}
 
@@ -169,6 +177,11 @@ func SyncModPatch(
 		if check.manifest == nil {
 			return SyncStats{}, errors.New("缺少远端增量清单数据")
 		}
+		if check.Mode == ModPatchManifest {
+			if err := validateReleaseManifest(check.manifest); err != nil {
+				return stats, err
+			}
+		}
 		var remoteNames []string
 		for _, file := range check.manifest.Files {
 			if name, ok := extractManagedModName(normalizeArchivePath(file.Path)); ok {
@@ -178,7 +191,7 @@ func SyncModPatch(
 		if _, err := legacyReplacements(legacyNames, remoteNames); err != nil {
 			return stats, err
 		}
-		stats, err = syncFromManifest(ctx, proxyState, threads, *check.manifest, gameDir, onProgress)
+		stats, err = syncFromManifest(ctx, proxyState, threads, *check.manifest, gameDir, check.Mode == ModPatchManifest, onProgress)
 	case ModPatchArchive:
 		if check.asset == nil {
 			return SyncStats{}, errors.New("缺少远端补丁压缩包元数据")
@@ -278,6 +291,7 @@ func syncFromManifest(
 	threads int,
 	manifest PatchManifest,
 	gameDir string,
+	verifySize bool,
 	onProgress func(StageProgress),
 ) (SyncStats, error) {
 	var stats SyncStats
@@ -307,6 +321,10 @@ func syncFromManifest(
 		}
 
 		matched, existed := matchesLocalHash(targetPath, item.SHA256, item.GitSHA)
+		if matched && verifySize {
+			info, statErr := os.Stat(targetPath)
+			matched = statErr == nil && info.Size() == item.Size
+		}
 		if matched {
 			stats.Unchanged++
 			continue
@@ -348,7 +366,12 @@ func syncFromManifest(
 		}
 
 		stagedPath := filepath.Join(stagingDir, fmt.Sprint(i))
-		err := netclient.DownloadURL(ctx, dlClient, threads, task.entry.URL, task.entry.SHA256, stagedPath, func(p netclient.ProgressReport) {
+		fileThreads := threads
+		if verifySize && task.entry.Size == 0 {
+			// 空配置没有首字节，Range 探测会被合规服务器以 HTTP 416 拒绝。
+			fileThreads = 1
+		}
+		err := netclient.DownloadURL(ctx, dlClient, fileThreads, task.entry.URL, task.entry.SHA256, stagedPath, func(p netclient.ProgressReport) {
 			if onProgress == nil {
 				return
 			}
@@ -368,6 +391,15 @@ func syncFromManifest(
 		})
 		if err != nil {
 			return stats, fmt.Errorf("同步文件 %s 失败: %w", task.entry.Path, err)
+		}
+		if verifySize {
+			info, err := os.Stat(stagedPath)
+			if err != nil {
+				return stats, fmt.Errorf("读取暂存文件 %s 失败: %w", task.entry.Path, err)
+			}
+			if info.Size() != task.entry.Size {
+				return stats, fmt.Errorf("文件 %s 大小不符（期望 %d，实际 %d）", task.entry.Path, task.entry.Size, info.Size())
+			}
 		}
 		if task.entry.GitSHA != "" {
 			actual, err := FileGitBlobSHA1(stagedPath)
@@ -499,6 +531,12 @@ func isLocalModPatchClean(gameDir string, m *PatchManifest) bool {
 		if ok, _ := matchesLocalHash(target, f.SHA256, f.GitSHA); !ok {
 			return false
 		}
+		if f.Size > 0 {
+			info, err := os.Stat(target)
+			if err != nil || info.Size() != f.Size {
+				return false
+			}
+		}
 	}
 
 	entries, err := os.ReadDir(filepath.Join(gameDir, "mods"))
@@ -516,32 +554,70 @@ func isLocalModPatchClean(gameDir string, m *PatchManifest) bool {
 }
 
 func fetchManifestAsset(ctx context.Context, client *http.Client, asset netclient.ReleaseAsset) (*PatchManifest, error) {
-	targetURL := asset.URL
-	accept := "application/octet-stream"
-	if targetURL == "" {
-		targetURL = asset.BrowserDownloadURL
-		accept = "application/json"
+	expectedDigest := strings.TrimPrefix(strings.ToLower(asset.Digest), "sha256:")
+	if asset.Digest != "" && !isHexDigest(expectedDigest, sha256.Size) {
+		return nil, errors.New("manifest.json 附件的 SHA-256 摘要无效")
 	}
+	type source struct{ url, accept string }
+	// 优先公开下载地址，避免读取小清单也消耗 API 配额；网络失败时仍可使用附件 API。
+	var sources []source
+	if asset.BrowserDownloadURL != "" {
+		sources = append(sources, source{asset.BrowserDownloadURL, "application/json"})
+	}
+	if asset.URL != "" && asset.URL != asset.BrowserDownloadURL {
+		sources = append(sources, source{asset.URL, "application/octet-stream"})
+	}
+	var failures []error
+	for _, src := range sources {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		m, err := readManifestSource(ctx, client, src.url, src.accept, expectedDigest)
+		if err == nil {
+			return m, nil
+		}
+		failures = append(failures, err)
+	}
+	if len(failures) == 0 {
+		return nil, errors.New("manifest.json 缺少下载地址")
+	}
+	return nil, errors.Join(failures...)
+}
+
+func readManifestSource(ctx context.Context, client *http.Client, targetURL, accept, expectedDigest string) (*PatchManifest, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "Yet-Another-GTNH-Patcher/"+version.Version)
 	req.Header.Set("Accept", accept)
-
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("读取 manifest.json 返回 HTTP %d", resp.StatusCode)
 	}
-	var m PatchManifest
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&m); err != nil {
+	const maxManifestBytes = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes+1))
+	if err != nil {
 		return nil, err
 	}
-	return &m, nil
+	if len(body) > maxManifestBytes {
+		return nil, errors.New("manifest.json 超过 4 MiB 大小限制")
+	}
+	if expectedDigest != "" {
+		actual := sha256.Sum256(body)
+		if hex.EncodeToString(actual[:]) != expectedDigest {
+			return nil, errors.New("manifest.json 的 SHA-256 校验不匹配")
+		}
+	}
+	var manifest PatchManifest
+	if err := json.Unmarshal(body, &manifest); err != nil {
+		return nil, fmt.Errorf("解析 manifest.json 失败: %w", err)
+	}
+	return &manifest, nil
 }
 
 func fetchRepoTreeManifest(ctx context.Context, client *http.Client, repo string) (*PatchManifest, string, error) {

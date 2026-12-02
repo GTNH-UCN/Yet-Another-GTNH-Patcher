@@ -498,6 +498,9 @@ func (m Model) formatModPatchStatus() (string, string) {
 		return m.styles.Muted.Render(m.spinner.View() + " 查询中"), "正在查询远端补丁清单..."
 	}
 	c := m.modPatchCheck
+	if c.Mode == "manifest" && !c.Ready {
+		return m.styles.ErrorText.Render("清单不可用"), c.StatusNote
+	}
 	if c.Mode == "" || !c.Ready {
 		note := c.StatusNote
 		if note == "" {

@@ -99,27 +99,43 @@ jmsync-build-5-main.1+32e22c89d4.jar
 默认仓库为 [GTNH-UCN/GTNH2026-Patch](https://github.com/GTNH-UCN/GTNH2026-Patch)。客户端 `internal/patcher` 按以下优先级自动探测分发形态：
 
 #### 形态 A（最推荐）：GitHub Release 发布 `manifest.json` + 单文件附件
-适合大体积 Mod 频繁小幅更新，客户端仅下载哈希有变化的单个文件，真正零多余流量：
+适合大体积 Mod 频繁小幅更新。清单是当前版本 `mods/` 与 `config/` 的**完整快照**，不能只列本次变化的文件；客户端读取清单后，仅下载缺失或哈希不一致的文件：
 
 ```json
 {
-  "version": "2026.12.01-1",
+  "version": "build-3-1",
   "files": [
     {
       "path": "mods/ExampleMod-1.2.0__yagp__.jar",
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "size": 458120,
-      "url": "https://github.com/GTNH-UCN/Your-Patch-Repo/releases/download/v2026.12.01/mods_ExampleMod-1.2.0__yagp__.jar"
+      "sha256": "e55cffc81a5ad8cfe85239d944a3ae9513645a9eed79bc884f51b80b2760fc46",
+      "size": 3,
+      "url": "https://github.com/GTNH-UCN/GTNH2026-Patch/releases/download/build-3-1/file-2d8de03f47f66cd55aef71943c75825e2aeaae44abda245d0442cd79e74e9720.bin"
     },
     {
       "path": "config/example.cfg",
       "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
-      "size": 1024,
-      "url": "https://github.com/GTNH-UCN/Your-Patch-Repo/releases/download/v2026.12.01/config__example.cfg"
+      "size": 2,
+      "url": "https://github.com/GTNH-UCN/GTNH2026-Patch/releases/download/build-3-1/file-f35107cc465aea59d2848d73be33a9e67dee90b09d280d860edad589acdc1314.bin"
     }
   ]
 }
 ```
+
+上例摘要对应 `mod` 和 `hi`，仅用于说明协议；真实 Mod 附件使用原始 jar 内容。补丁仓库的 `scripts/build_release.py` 从源文件计算实际字段，不手工维护摘要。
+
+字段与校验要求：
+
+- `version` 使用不可变 Release tag，如 `build-<run_number>-<run_attempt>`；客户端兼容旧清单缺少版本时使用 Release tag。
+- `files` 必须非空，至少包含一个后缀受管 Mod。`path` 是相对 `.minecraft` 的规范 `/` 路径，仅允许直属 `mods/*__yagp__.jar` 或递归的 `config/...`；禁止越界、反斜杠、Windows 保留名称、尾随空格/句点、大小写冲突和文件/父目录冲突。
+- 每个文件必须声明内容的 64 个十六进制字符 `sha256`、非负字节数 `size` 和绝对 HTTP(S) `url`。零字节只允许对应空内容摘要；非空文件不能省略大小。可选 `git_sha` 若存在也会校验。
+- 附件名为 `file-<完整相对路径 UTF-8 的 SHA256>.bin`，与 `path` 一一对应；哈希的是路径，内容摘要单独存放在 `sha256`。附件名使用 ASCII，避免 `+`、中文和重复文件名的兼容问题。客户端仍按 `path` 安装为原始 jar/config 文件名。
+- 清单大小上限为 4 MiB。优先使用附件公开下载地址，失败再尝试附件 API；GitHub 提供附件摘要时同时校验清单自身 SHA-256。
+
+客户端检查本地文件哈希和大小，不仅比较版本号。同版本的缺失或损坏文件也会修复。全部变化文件暂存并校验通过后才开始安装、接管和过期 Mod 清理；下载失败或校验失败时保留原文件。安装/清理阶段的磁盘错误仍可能留下部分已完成操作，不提供全实例事务回滚。
+
+发布流程：在固定提交上生成完整清单与全部附件，先创建 draft Release，上传所有单文件附件，最后上传 `manifest.json`，全部成功后才公开并标记 latest。使用独立 tag，不覆盖已公开版本；失败的 draft 不应作为最新补丁供客户端下载。
+
+如果最新 Release 存在 `manifest.json` 但读取或校验失败，客户端显示“清单不可用”并停止，不切换到整包或分支。只有 Release 未提供清单时才考虑下面的兼容分发形态。
 
 #### 形态 B：GitHub Release 发布 `.7z` 或 `.zip` 整包
 与 `Translation-of-GTNH` 打包方式一致，将 `mods/*__yagp__.jar`、`config/...`、`shaderpacks/...` 打包为一个 `.7z` 或 `.zip` 发布到 Release。客户端多线程拉取压缩包后，会在解压时逐文件校验本地 SHA-256（仅改写变化文件），并自动清理包外残留的旧版 `mods/*__yagp__.jar` 及旧前缀 `mods/__yagp__*.jar` 文件。

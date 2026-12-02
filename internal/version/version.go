@@ -13,7 +13,7 @@ import (
 
 // 编译期可通过 -ldflags "-X github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/version.Version=..." 注入。
 var (
-	Version   = "0.1.0"
+	Version   = "0.2.0"
 	Commit    = "dev"
 	BuildTime = "local"
 )
@@ -218,6 +218,9 @@ func CheckRemote(ctx context.Context, client *http.Client, repo, branch string) 
 	var lastErr error
 	sawNotFound := false
 	for _, ep := range endpoints {
+		if err := ctx.Err(); err != nil {
+			return CheckResult{}, err
+		}
 		body, status, err := fetchBytes(ctx, client, ep.url, ep.accept)
 		if err != nil {
 			lastErr = err
@@ -247,6 +250,10 @@ func CheckRemote(ctx context.Context, client *http.Client, repo, branch string) 
 		return Evaluate(Version, manifest)
 	}
 
+	// 取消优先于此前的 404，不能把中断的检测报告成“尚未发布”。
+	if err := ctx.Err(); err != nil {
+		return CheckResult{}, err
+	}
 	if sawNotFound {
 		return CheckResult{
 			CurrentVersion: Version,

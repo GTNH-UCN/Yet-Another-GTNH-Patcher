@@ -103,21 +103,25 @@ func TestYAGPManagedModsIncrementalSync(t *testing.T) {
 			{
 				Path:   "mods/keep-2.0__yagp__.jar",
 				SHA256: shaHex(keepBytes),
+				Size:   int64(len(keepBytes)),
 				URL:    srv.URL + "/files/keep-2.0__yagp__.jar",
 			},
 			{
 				Path:   "mods/hotfix__yagp__.jar",
 				SHA256: shaHex(remoteFiles["/files/hotfix__yagp__.jar"]),
+				Size:   int64(len(remoteFiles["/files/hotfix__yagp__.jar"])),
 				URL:    srv.URL + "/files/hotfix__yagp__.jar",
 			},
 			{
 				Path:   "mods/added-1.0__yagp__.jar",
 				SHA256: shaHex(remoteFiles["/files/added-1.0__yagp__.jar"]),
+				Size:   int64(len(remoteFiles["/files/added-1.0__yagp__.jar"])),
 				URL:    srv.URL + "/files/added-1.0__yagp__.jar",
 			},
 			{
 				Path:   "config/gtnh.cfg",
 				SHA256: shaHex(remoteFiles["/files/gtnh.cfg"]),
+				Size:   int64(len(remoteFiles["/files/gtnh.cfg"])),
 				URL:    srv.URL + "/files/gtnh.cfg",
 			},
 		},
