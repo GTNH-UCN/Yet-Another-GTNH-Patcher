@@ -16,14 +16,20 @@ func (m Model) View() string {
 	if m.screen == ScreenLogs {
 		return m.renderFullLogs()
 	}
-	if m.windowTooSmall() {
+	if m.screen == ScreenLegacyMods && m.windowTooSmall() {
 		return m.renderSmallWindow()
+	}
+	if m.width < 60 || m.height < 20 {
+		return m.renderNarrowWindow()
 	}
 	return m.renderMainContent()
 }
 
-// 按实际渲染结果判断是否能审阅当前界面，输入处理采用同一判定。
+// 仅删除确认页需要保证名单完整可见；普通页面空间不足不应禁用操作。
 func (m Model) windowTooSmall() bool {
+	if m.screen != ScreenLegacyMods {
+		return false
+	}
 	if m.width < 60 || m.height < 20 {
 		return true
 	}
@@ -35,53 +41,91 @@ func (m Model) renderMainContent() string {
 	w := m.cardWidth()
 	sections := []string{m.renderHeader(w)}
 	if !m.proxyState.UsingProxy {
-		sections = append(sections, m.styles.ErrorText.Render("▲ 直连模式（未使用代理） · 如连接失败请检查网络/代理"))
+		sections = append(sections, m.renderDirectBanner(w))
 	}
+	var body string
 	switch m.screen {
 	case ScreenForceUpdate:
-		sections = append(sections, m.renderForceUpdate(w))
+		body = m.renderForceUpdate(w)
 	case ScreenUpdateModal:
-		sections = append(sections, m.renderUpdateModal(w))
+		body = m.renderUpdateModal(w)
 	case ScreenLegacyMods:
-		sections = append(sections, m.renderLegacyMods(w))
+		body = m.renderLegacyMods(w)
 	case ScreenGameDir:
-		sections = append(sections, m.renderGameDirWizard(w))
+		body = m.renderGameDirWizard(w)
 	case ScreenSettings:
-		sections = append(sections, m.renderSettings(w))
+		body = m.renderSettings(w)
 	default:
-		sections = append(sections, m.renderDashboard(w))
+		body = m.renderDashboard(w)
 	}
-	if m.screen != ScreenLegacyMods && m.screen != ScreenForceUpdate && m.screen != ScreenUpdateModal {
-		sections = append(sections, m.renderLogs(w))
+	sections = append(sections, body)
+	if m.screen != ScreenLegacyMods {
+		remaining := m.availableBodyHeight() - lipgloss.Height(body)
+		if logs := m.renderLogs(w, remaining); logs != "" {
+			sections = append(sections, logs)
+		}
 	}
 	sections = append(sections, m.renderFooter())
 	return m.styles.AppFrame.Render(lipgloss.JoinVertical(lipgloss.Left, sections...))
 }
 
-// 卡片高度扣除固定区域后再分配，避免候选项或长更新说明把操作键挤出视图。
+func (m Model) renderDirectBanner(width int) string {
+	return m.styles.DirectBanner.Width(width - 2).Render(ansi.Truncate("! 当前处于直连模式（未使用代理） · 连接失败时请按 [s] 设置代理", max(1, width-4), "…"))
+}
+
+// 根据实际顶栏与页脚高度分配卡片空间，详情和日志各自在剩余空间内收缩。
 func (m Model) availableBodyHeight() int {
 	width := m.cardWidth()
 	used := m.styles.AppFrame.GetVerticalFrameSize() + lipgloss.Height(m.renderHeader(width)) + lipgloss.Height(m.renderFooter())
 	if !m.proxyState.UsingProxy {
-		used++
-	}
-	if m.screen != ScreenLegacyMods && m.screen != ScreenForceUpdate && m.screen != ScreenUpdateModal {
-		used += lipgloss.Height(m.renderLogs(width))
+		used += lipgloss.Height(m.renderDirectBanner(width))
 	}
 	return max(0, m.height-used)
 }
 
-func (m Model) compact() bool { return m.height < 40 || m.width < 90 }
-
 func (m Model) renderSmallWindow() string {
-	lines := []string{"YAGP · 请放大终端窗口（建议至少 80×24）"}
-	if m.busy {
-		lines = append(lines, "目标: "+m.confirmedDir.CleanedPath, m.busyTitle, m.curProgress.Description, "Esc 取消任务 · Ctrl+C 等待清理后退出")
-	} else {
-		lines = append(lines, "Ctrl+C 退出；确认名单需放大窗口后查看")
+	lines := []string{"YAGP · 请放大终端窗口以审阅完整删除名单", "Esc 取消 · Ctrl+C 清理后退出"}
+	for i := range lines {
+		lines[i] = ansi.Truncate(lines[i], max(1, m.width), "…")
+	}
+	return strings.Join(lines[:min(len(lines), max(1, m.height))], "\n")
+}
+
+// 很小的窗口保留当前输入和返回键，放大后恢复完整卡片布局。
+func (m Model) renderNarrowWindow() string {
+	lines := []string{"YAGP"}
+	switch m.screen {
+	case ScreenGameDir:
+		lines = append(lines, "游戏目录", m.dirInput.View(), "Enter 确认 · Esc 返回")
+	case ScreenSettings:
+		lines = append(lines, "代理与补丁设置")
+		switch m.settingField {
+		case 0:
+			lines = append(lines, "代理模式: "+string(m.editProxyMode))
+		case 1:
+			lines = append(lines, m.customProxyInput.View())
+		case 2:
+			lines = append(lines, fmt.Sprintf("下载并发: %d", m.editThreads))
+		case 3:
+			lines = append(lines, "过滤说明文档: "+boolCN(m.editExcludeDocs))
+		case 4:
+			lines = append(lines, m.modRepoInput.View())
+		}
+		lines = append(lines, "Enter 保存 · Esc 返回")
+	case ScreenForceUpdate:
+		lines = append(lines, "需要升级客户端", "o 下载 · r 重试 · q 退出")
+	case ScreenUpdateModal:
+		lines = append(lines, "客户端版本信息", "o 下载 · Esc 返回")
+	default:
+		lines = append(lines, "目标实例", m.confirmedDir.CleanedPath)
+		if m.busy {
+			lines = append(lines, m.busyTitle, m.curProgress.Description, "Esc 取消 · Ctrl+C 退出")
+		} else {
+			lines = append(lines, "1 全部 · 2 汉化 · 3 补丁", "d 目录 · s 设置 · q 退出")
+		}
 	}
 	for i := range lines {
-		lines[i] = truncateEnd(lines[i], max(1, m.width))
+		lines[i] = ansi.Truncate(lines[i], max(1, m.width), "…")
 	}
 	return strings.Join(lines[:min(len(lines), max(1, m.height))], "\n")
 }
@@ -142,39 +186,75 @@ func (m Model) renderHeader(width int) string {
 }
 
 func (m Model) renderDashboard(width int) string {
+	inner := width - 6
+	dirStatus := m.styles.BadgeOK.Render("✓ 已验证")
+	if m.confirmedDir.Kind == gamedir.KindMinecraftModded {
+		dirStatus = m.styles.BadgePending.Render("● 通用整合包结构")
+	}
+	layout := ""
+	if m.confirmedDir.LayoutLabel != "" {
+		layout = "  " + m.styles.Muted.Render("["+m.confirmedDir.LayoutLabel+"]")
+	}
+	instBody := m.styles.SectionTitle.Render("目标实例 · GTNH") + "  " + dirStatus + layout + "\n" +
+		m.styles.Label.Render("游戏路径: ") + m.styles.Value.Render(truncateMiddle(m.confirmedDir.CleanedPath, inner-10))
+	instance := m.styles.Card.Width(width - 2).Render(instBody)
+
 	transBadge, transSub := m.formatTranslationStatus()
 	modBadge, modSub := m.formatModPatchStatus()
-	dirLabel := "✓ 已验证"
-	if m.confirmedDir.Kind == gamedir.KindMinecraftModded {
-		dirLabel = "通用整合包，请确认用途"
+	items := []struct{ title, badge, desc string }{
+		{"[1] 一键全部检查并更新", m.styles.Muted.Render(fmt.Sprintf("%d 线程并发", m.cfg.DownloadThreads)), "先准备 Mod/Config 补丁，再更新汉化并应用补丁"},
+		{"[2] 更新 / 重装最新汉化包", transBadge, transSub},
+		{"[3] 同步 Mod / Config 增量补丁", modBadge, modSub},
+		{"[d] 切换 / 修改 .minecraft 游戏目录", "", "支持标准 .minecraft、Prism/MultiMC 与 PCL2/HMCL 隔离实例"},
+		{"[s] 网络代理、下载并发与仓库源设置", m.styles.Muted.Render(m.proxyState.Source), fmt.Sprintf("并发线程: %d  |  过滤说明文档: %s", m.cfg.DownloadThreads, boolCN(m.cfg.ExcludeRootDocs))},
+		{"[r] 刷新远端版本与网络连通性状态", "", "重新检测客户端更新、汉化 Release 版本及 GitHub 延迟"},
 	}
-	target := m.styles.SectionTitle.Render("目标实例 · "+dirLabel) + "\n" + m.styles.Value.Render(truncateMiddle(m.confirmedDir.CleanedPath, width-6))
-	if m.busy && m.compact() {
-		return target + "\n" + m.renderProgressCard(width)
-	}
-	entries := []struct{ title, desc string }{
-		{"[1] 全部更新（汉化 + Mod/Config）", "先准备补丁，再更新汉化并应用补丁"},
-		{"[2] 更新 / 重装汉化  " + transBadge, transSub},
-		{"[3] 同步 Mod / Config  " + modBadge, modSub},
-		{"[d] 切换游戏目录", "支持标准目录与隔离实例"},
-		{"[s] 代理、下载线程与补丁源设置", fmt.Sprintf("并发 %d 线程", m.cfg.DownloadThreads)},
-		{"[r] 刷新远端版本和连接状态", "重新查询客户端、汉化与补丁状态"},
-	}
-	lines := []string{target}
-	for i, item := range entries {
-		style := m.styles.MenuItem
-		if i == m.menuCursor {
-			style = m.styles.MenuSelected
-		}
-		lines = append(lines, style.Render(ansi.Truncate(item.title, max(1, width-4), "…")))
-		if !m.compact() {
-			lines = append(lines, m.styles.MenuDesc.Render(truncateEnd(item.desc, width-6)))
+	// 优先保留当前菜单项的说明，再按菜单顺序补足；边框和标题始终保留。
+	priority := []int{m.menuCursor}
+	for i := range items {
+		if i != m.menuCursor {
+			priority = append(priority, i)
 		}
 	}
+	budget := m.availableBodyHeight() - 4 // 为最近日志卡保留标题和一条记录。
+	progress := ""
 	if m.busy {
-		lines = append(lines, m.renderProgressCard(width))
+		progress = m.renderProgressCard(width)
+		budget -= lipgloss.Height(progress)
 	}
-	return strings.Join(lines, "\n")
+	for details := len(items); details >= 0; details-- {
+		visible := make(map[int]bool, details)
+		for _, i := range priority[:details] {
+			visible[i] = true
+		}
+		lines := []string{m.styles.SectionTitle.Render("补丁管理与操作")}
+		for i, item := range items {
+			head := item.title
+			if item.badge != "" {
+				head += "  " + item.badge
+			}
+			style := m.styles.MenuItem
+			if i == m.menuCursor {
+				style = m.styles.MenuSelected
+			}
+			lines = append(lines, style.Render(ansi.Truncate(head, max(1, inner-2), "…")))
+			if visible[i] {
+				lines = append(lines, m.styles.MenuDesc.Render(truncateEnd(item.desc, inner-2)))
+			}
+		}
+		menu := m.styles.CardFocused.Width(width - 2).Render(strings.Join(lines, "\n"))
+		body := instance + "\n" + menu
+		if lipgloss.Height(body) <= budget || details == 0 {
+			if m.busy {
+				if lipgloss.Height(body) > budget {
+					return instance + "\n" + progress
+				}
+				body += "\n" + progress
+			}
+			return body
+		}
+	}
+	return instance
 }
 
 func (m Model) renderProgressCard(width int) string {
@@ -243,21 +323,12 @@ func (m Model) renderGameDirWizard(width int) string {
 	if m.confirmedDir.Valid {
 		hint += " · Esc 返回"
 	}
-	// 小窗口移除装饰空行，再按卡片的实际折行高度收缩候选窗口。
-	if m.compact() {
-		compactLines := make([]string, 0, len(lines))
-		for _, line := range lines {
-			if line != "" {
-				compactLines = append(compactLines, line)
-			}
-		}
-		lines = compactLines
-	}
+	spacious := true
 	limit := min(4, len(m.dirCandidates))
 	for {
 		content := append([]string(nil), lines...)
 		if limit > 0 {
-			if !m.compact() {
+			if spacious {
 				content = append(content, "")
 			}
 			content = append(content, m.styles.Label.Render("候选实例（Tab / ↑ / ↓ 选择）："))
@@ -272,15 +343,26 @@ func (m Model) renderGameDirWizard(width int) string {
 			}
 			content = append(content, m.styles.Muted.Render(fmt.Sprintf("显示 %d–%d / %d", start+1, end, len(m.dirCandidates))))
 		}
-		if !m.compact() {
+		if spacious {
 			content = append(content, "")
 		}
 		content = append(content, m.styles.Muted.Render(hint))
 		card := m.styles.CardFocused.Width(width - 2).Render(strings.Join(content, "\n"))
-		if limit <= 1 || lipgloss.Height(card) <= m.availableBodyHeight() {
+		if lipgloss.Height(card) <= m.availableBodyHeight() || (!spacious && limit <= 1) {
 			return card
 		}
-		limit--
+		if spacious {
+			spacious = false
+			withoutSpacing := make([]string, 0, len(lines))
+			for _, line := range lines {
+				if line != "" {
+					withoutSpacing = append(withoutSpacing, line)
+				}
+			}
+			lines = withoutSpacing
+		} else {
+			limit--
+		}
 	}
 }
 
@@ -365,9 +447,6 @@ func (m Model) renderLegacyMods(width int) string {
 }
 
 func (m Model) renderForceUpdate(width int) string {
-	if m.compact() {
-		return m.renderCompactUpdate(width, true)
-	}
 	res := m.updateResult
 	var lines []string
 	lines = append(lines, m.styles.ErrorText.Bold(true).Render("▲ 需要强制升级客户端版本"))
@@ -383,11 +462,7 @@ func (m Model) renderForceUpdate(width int) string {
 		if len(res.Manifest.Changelog) > 0 {
 			lines = append(lines, "")
 			lines = append(lines, m.styles.SectionTitle.Render("版本更新内容："))
-			for i, item := range res.Manifest.Changelog {
-				if m.compact() && i >= 2 {
-					lines = append(lines, "  更多更新说明请查看下载页面")
-					break
-				}
+			for _, item := range res.Manifest.Changelog {
 				lines = append(lines, "  • "+item)
 			}
 		}
@@ -404,9 +479,6 @@ func (m Model) renderForceUpdate(width int) string {
 }
 
 func (m Model) renderUpdateModal(width int) string {
-	if m.compact() {
-		return m.renderCompactUpdate(width, false)
-	}
 	res := m.updateResult
 	var lines []string
 	if res == nil {
@@ -431,11 +503,7 @@ func (m Model) renderUpdateModal(width int) string {
 		if len(res.Manifest.Changelog) > 0 {
 			lines = append(lines, "")
 			lines = append(lines, m.styles.SectionTitle.Render("更新说明："))
-			for i, item := range res.Manifest.Changelog {
-				if m.compact() && i >= 2 {
-					lines = append(lines, "  更多更新说明请查看下载页面")
-					break
-				}
+			for _, item := range res.Manifest.Changelog {
 				lines = append(lines, "  • "+item)
 			}
 		}
@@ -472,50 +540,70 @@ func (m Model) renderCompactUpdate(width int, force bool) string {
 		}
 		lines = append(lines, "完整说明和下载：按 o 打开发布页面", truncateMiddle(res.Manifest.ReleaseURL, width-8))
 	}
-	return m.styles.CardWarning.Width(width - 2).Render(strings.Join(lines, "\n"))
+	style := m.styles.CardWarning
+	if force {
+		style = m.styles.CardDanger
+	}
+	return style.Width(width - 2).Render(strings.Join(lines, "\n"))
 }
 
-func (m Model) renderLogs(width int) string {
-	count := 4
-	if m.compact() {
-		count = 2
+func (m Model) renderLogs(width, height int) string {
+	if height < 4 {
+		return ""
 	}
-	lines := []string{m.styles.Label.Render("最近日志（l 查看完整内容）")}
+	count := min(4, height-3)
+	title := m.styles.SectionTitle.Render("最近状态日志")
+	if m.screen == ScreenDashboard || m.screen == ScreenForceUpdate {
+		title += m.styles.Muted.Render("（l 查看完整内容）")
+	}
+	lines := []string{title}
+	if len(m.logs) == 0 {
+		lines = append(lines, m.styles.Muted.Render("  暂无记录"))
+	}
 	for _, entry := range m.logs[max(0, len(m.logs)-count):] {
-		style := m.styles.Label
-		if entry.Level == "err" {
-			style = m.styles.ErrorText
-		} else if entry.Level == "warn" {
-			style = m.styles.WarnText
-		} else if entry.Level == "ok" {
-			style = m.styles.SuccessText
+		prefix, style := "›", m.styles.Label
+		switch entry.Level {
+		case "err":
+			prefix, style = "✗", m.styles.ErrorText
+		case "warn":
+			prefix, style = "!", m.styles.WarnText
+		case "ok":
+			prefix, style = "✓", m.styles.SuccessText
 		}
-		lines = append(lines, style.Render(entry.Time+" "+truncateEnd(entry.Message, width-10)))
+		lines = append(lines, m.styles.Muted.Render(entry.Time)+" "+style.Render(prefix+" "+truncateEnd(strings.ReplaceAll(entry.Message, "\n", " "), width-20)))
 	}
-	return strings.Join(lines, "\n")
+	return m.styles.Card.Width(width - 2).Render(strings.Join(lines, "\n"))
 }
 
 func (m Model) renderFooter() string {
-	var hint string
+	var pairs [][2]string
 	switch m.screen {
 	case ScreenGameDir:
-		hint = "Enter 确认 · Tab/↑/↓ 候选 · Ctrl+C 退出"
+		pairs = [][2]string{{"Enter", "确认"}, {"Tab/↑/↓", "候选"}}
+		if m.confirmedDir.Valid {
+			pairs = append(pairs, [2]string{"Esc", "返回"})
+		}
+		pairs = append(pairs, [2]string{"Ctrl+C", "退出"})
 	case ScreenSettings:
-		hint = "↑/↓ 选择 · ←/→ 调整 · Enter 保存 · Esc 返回"
+		pairs = [][2]string{{"↑/↓", "选择项"}, {"←/→", "调整"}, {"Enter", "保存"}, {"Esc", "返回"}}
 	case ScreenForceUpdate:
-		hint = "Enter/o 下载 · r 重试 · l 日志 · q 退出"
+		pairs = [][2]string{{"Enter/o", "下载"}, {"r", "重试"}, {"l", "日志"}, {"q", "退出"}}
 	case ScreenUpdateModal:
-		hint = "o 下载 · Enter/Esc 继续使用"
+		pairs = [][2]string{{"o", "下载"}, {"Enter/Esc", "继续使用"}}
 	case ScreenLegacyMods:
-		hint = "↑/↓ 滚动 · ←/→ 选择 · Enter 确认 · Esc 取消"
+		pairs = [][2]string{{"↑/↓", "滚动"}, {"←/→", "选择"}, {"Enter", "确认"}, {"Esc", "取消"}}
 	default:
 		if m.busy {
-			hint = "Esc 取消任务 · l 日志 · Ctrl+C 清理后退出"
+			pairs = [][2]string{{"Esc", "取消任务"}, {"l", "日志"}, {"Ctrl+C", "清理后退出"}}
 		} else {
-			hint = "↑/↓ 选择 · 1/2/3 更新 · d 目录 · s 设置 · l 日志 · q 退出"
+			pairs = [][2]string{{"↑/↓", "选择"}, {"Enter", "执行"}, {"1/2/3", "更新"}, {"d", "目录"}, {"s", "设置"}, {"r", "刷新"}, {"u", "版本"}, {"l", "日志"}, {"q", "退出"}}
 		}
 	}
-	return ansi.Wrap(hint, max(1, m.cardWidth()), "")
+	parts := make([]string, 0, len(pairs))
+	for _, pair := range pairs {
+		parts = append(parts, m.styles.FooterKey.Render(pair[0])+" "+m.styles.FooterDesc.Render(pair[1]))
+	}
+	return ansi.Wrap(strings.Join(parts, " · "), max(1, m.cardWidth()), "")
 }
 
 func (m Model) fullLogLines() []string {

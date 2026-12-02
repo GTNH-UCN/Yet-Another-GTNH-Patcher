@@ -559,3 +559,102 @@ func TestCandidateNavigationStartsAtBoundaryWithoutSelection(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardKeepsVisualCardsAtSupportedSizes(t *testing.T) {
+	for _, size := range [][2]int{{80, 24}, {96, 28}, {110, 24}, {120, 35}} {
+		for _, busy := range []bool{false, true} {
+			m := readyTestModel(t)
+			m.confirmedDir.LayoutLabel = "标准 .minecraft"
+			m.busy, m.busyTitle = busy, "下载补丁"
+			m.curProgress.Description = "正在下载受管 Mod"
+			next, _ := m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+			m = next.(Model)
+			view := m.View()
+			if lipgloss.Width(view) > m.width || lipgloss.Height(view) > m.height {
+				t.Fatalf("cards overflow at %v busy=%v:\n%s", size, busy, view)
+			}
+			for _, text := range []string{"目标实例", "游戏路径:", "最近状态日志", "标准 .minecraft"} {
+				if !strings.Contains(view, text) {
+					t.Fatalf("missing %q at %v busy=%v:\n%s", text, size, busy, view)
+				}
+			}
+			if strings.Count(view, "╭") < 3 || strings.Count(view, "╰") < 3 {
+				t.Fatalf("card borders lost at %v busy=%v:\n%s", size, busy, view)
+			}
+			if busy {
+				if !strings.Contains(view, "下载补丁") || !strings.Contains(view, "Esc 取消任务") {
+					t.Fatal("progress or cancellation hidden")
+				}
+			} else {
+				for _, text := range []string{"补丁管理与操作", "[1] 一键全部", "[2] 更新", "[3] 同步", "[d]", "[s]", "[r]"} {
+					if !strings.Contains(view, text) {
+						t.Fatalf("menu entry %q missing at %v", text, size)
+					}
+				}
+				if size[1] >= 35 && !strings.Contains(view, "重新检测客户端更新、汉化 Release") {
+					t.Fatal("large window unnecessarily hid menu details")
+				}
+			}
+		}
+	}
+}
+
+func TestUpdateCardKeepsFullDetailsWhenSpaceAllows(t *testing.T) {
+	for _, screen := range []Screen{ScreenForceUpdate, ScreenUpdateModal} {
+		for _, size := range [][2]int{{80, 24}, {96, 28}, {120, 35}} {
+			m := readyTestModel(t)
+			m.screen = screen
+			m.updateResult = &version.CheckResult{Level: version.UpdatePrompt, Manifest: version.RemoteManifest{LatestVersion: "0.3.0", ForceVersion: "0.2.0", ReleaseURL: "https://github.com/owner/repo/releases/tag/v0.3.0", Changelog: []string{"修复下载问题"}}}
+			next, _ := m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+			m = next.(Model)
+			view := m.View()
+			if lipgloss.Width(view) > m.width || lipgloss.Height(view) > m.height || strings.Count(view, "╭") < 1 {
+				t.Fatalf("update card invalid at %v:\n%s", size, view)
+			}
+			if screen == ScreenUpdateModal && !strings.Contains(view, "更新说明：") {
+				t.Fatal("short release notes unnecessarily compacted")
+			}
+			if size[1] >= 28 && !strings.Contains(view, "最近状态日志") {
+				t.Fatal("update page hid logs despite available space")
+			}
+			if size[1] >= 35 && screen == ScreenForceUpdate && !strings.Contains(view, "版本更新内容：") {
+				t.Fatal("force page lost original details")
+			}
+		}
+	}
+}
+
+func TestSmallOrdinaryPagesKeepEditingAndEscape(t *testing.T) {
+	for _, screen := range []Screen{ScreenGameDir, ScreenSettings} {
+		m := readyTestModel(t)
+		if screen == ScreenGameDir {
+			m = m.openGameDirScreen()
+		} else {
+			m = m.openSettingsScreen()
+			m.settingField = 1
+			m.customProxyInput.Focus()
+		}
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 25, Height: 8})
+		m = next.(Model)
+		if strings.Contains(m.View(), "请放大终端") {
+			t.Fatal("ordinary input replaced by blocking size notice")
+		}
+		before := m.dirInput.Value()
+		if screen == ScreenSettings {
+			before = m.customProxyInput.Value()
+		}
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
+		m = next.(Model)
+		after := m.dirInput.Value()
+		if screen == ScreenSettings {
+			after = m.customProxyInput.Value()
+		}
+		if before == after {
+			t.Fatal("small window swallowed text input")
+		}
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		if next.(Model).screen != ScreenDashboard {
+			t.Fatal("small window swallowed escape")
+		}
+	}
+}

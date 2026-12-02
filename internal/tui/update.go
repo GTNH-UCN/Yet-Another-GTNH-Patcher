@@ -214,7 +214,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.cancelFlow(true)
 		}
 		// 过小窗口无法审阅名单，禁止隐藏界面中的确认和安装操作。
-		if m.screen != ScreenLogs && m.windowTooSmall() {
+		if m.screen == ScreenLegacyMods && m.windowTooSmall() {
 			if msg.String() == "esc" && (m.busy || m.prepared != nil) {
 				return m.cancelFlow(false)
 			}

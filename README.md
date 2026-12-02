@@ -4,7 +4,7 @@
 
 ## 下载与运行
 
-前往 [v0.2.0 Release](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/releases/tag/v0.2.0) 下载与你的系统、处理器架构对应的文件：
+前往 [v1.0.0 Release](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/releases/tag/v1.0.0) 下载与你的系统、处理器架构对应的文件：
 
 | 系统 | 架构 | 可执行文件 |
 | --- | --- | --- |

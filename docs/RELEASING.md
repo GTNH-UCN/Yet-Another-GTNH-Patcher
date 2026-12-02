@@ -6,10 +6,10 @@
 
 1. 确认目标工作区的 `git status --short --branch`、远端状态和完整差异，保留无关工作；不得覆盖现有标签。
 2. 更新 `internal/version/version.go` 中的默认 `Version`，并在 `CHANGELOG.md` 为新版本增加 `## [版本号] - YYYY-MM-DD` 节。至少包含一条变更列表；Release 工作流会提取这一节作为发布说明，缺失时停止发布。
-3. 更新 `version.json` 的最新版本及升级策略，保持 `force_version <= prompt_version <= latest_version`。只将不再兼容的旧客户端纳入强制升级，普通功能升级使用推荐或可选升级。
+3. 准备 `version.json` 的最新版本及升级策略，在 Release 附件发布并验证可下载后再推送，保持 `force_version <= prompt_version <= latest_version`。只将不再兼容的旧客户端纳入强制升级，普通功能升级使用推荐或可选升级。
 4. 核对 README、[使用指南](USAGE.md)、[架构](ARCHITECTURE.md) 和[协议](PATCH_SPEC.md)，特别是下载文件名、状态位置与失败保护范围。
 
-0.2.0 的策略为：`latest_version=0.2.0`、`prompt_version=0.2.0`、`force_version=0.1.0`。0.1.0 用户会收到可关闭的升级提示；0.2.0 用户无需升级。客户端只检查版本并打开下载页，不自动替换自身。
+1.0.0 的发布策略为：`latest_version=1.0.0`、`prompt_version=1.0.0`、`force_version=1.0.0`。低于 1.0.0 的用户需要先升级；1.0.0 用户无需升级。客户端只检查版本并打开下载页，不自动替换自身。
 
 ## 验证与提交
 
@@ -32,12 +32,12 @@ git diff --check
 
 ## 标签发布
 
-下列命令用于已经审阅并获准发布的目标提交，以 0.2.0 为例；版本升级时替换为对应标签，不重复运行已有版本。
+下列命令用于已经审阅并获准发布的目标提交，以 1.0.0 为例；版本升级时替换为对应标签，不重复运行已有版本。
 
 ```bash
 git push origin main
-git tag -a v0.2.0 -m "YAGP v0.2.0"
-git push origin refs/tags/v0.2.0
+git tag -a v1.0.0 -m "YAGP v1.0.0"
+git push origin refs/tags/v1.0.0
 ```
 
 `v*` 标签触发 `Release` 工作流：静态检查与竞态测试 → 提取版本 Changelog → 注入版本、提交号和构建时间 → 构建四平台文件 → 生成压缩包与 `SHA256SUMS.txt` → 发布 GitHub Release；手动指定升级策略时，只有产物发布成功才更新 main 的版本策略与对应 Changelog，并在推送前运行版本校验。任一步失败应先调查日志，不移动已公开标签或覆盖产物来隐藏失败。
