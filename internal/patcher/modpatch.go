@@ -541,11 +541,14 @@ func fetchRepoTreeManifest(ctx context.Context, client *http.Client, repo string
 			continue
 		}
 		rel := node.Path
+		if !isPatchPayload(rel, false) {
+			continue
+		}
 		if err := validatePortablePath(rel); err != nil {
 			return nil, "", err
 		}
-		if !isPatchPayload(rel, false) {
-			continue
+		if !isHexDigest(node.SHA, 20) {
+			return nil, "", fmt.Errorf("补丁文件缺少有效的 Git Blob SHA-1: %s", rel)
 		}
 		// 固定提交的 Raw 地址支持 Range，分片请求无需消耗 Contents API 配额。
 		rawURL := url.URL{Scheme: "https", Host: "raw.githubusercontent.com", Path: fmt.Sprintf("/%s/%s/%s", repo, commit.SHA, rel)}

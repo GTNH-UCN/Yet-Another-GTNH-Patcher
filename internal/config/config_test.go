@@ -12,11 +12,14 @@ func TestConfigSaveLoadAndRecentDeduplication(t *testing.T) {
 	cfg.ProxyMode = ProxyModeCustom
 	cfg.CustomProxyURL = "http://127.0.0.1:7890"
 	cfg.DownloadThreads = 16
-	cfg.SetGameDir("/games/gtnh-a/.minecraft")
-	cfg.SetGameDir("/games/gtnh-b/.minecraft")
-	cfg.SetGameDir("/games/gtnh-a/.minecraft")
+	gameRoot := t.TempDir()
+	gameA := filepath.Join(gameRoot, "gtnh-a", ".minecraft")
+	gameB := filepath.Join(gameRoot, "gtnh-b", ".minecraft")
+	cfg.SetGameDir(gameA)
+	cfg.SetGameDir(gameB)
+	cfg.SetGameDir(gameA)
 
-	if len(cfg.RecentGameDirs) != 2 || cfg.RecentGameDirs[0] != "/games/gtnh-a/.minecraft" {
+	if len(cfg.RecentGameDirs) != 2 || cfg.RecentGameDirs[0] != gameA {
 		t.Fatalf("unexpected recent dirs order/dedup: %+v", cfg.RecentGameDirs)
 	}
 
@@ -28,7 +31,7 @@ func TestConfigSaveLoadAndRecentDeduplication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if loaded.DownloadThreads != 16 || loaded.ProxyMode != ProxyModeCustom || loaded.GameDir != "/games/gtnh-a/.minecraft" {
+	if loaded.DownloadThreads != 16 || loaded.ProxyMode != ProxyModeCustom || loaded.GameDir != gameA {
 		t.Fatalf("loaded config mismatch: %+v", loaded)
 	}
 }

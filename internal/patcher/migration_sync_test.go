@@ -283,10 +283,10 @@ func TestGitTreeManifestPinsAndEscapesRawURLs(t *testing.T) {
 			t.Fatalf("unexpected tree request: %s", r.URL)
 		}
 		return migrationJSONResponse(`{"sha":"` + treeSHA + `","truncated":false,"tree":[
-			{"path":"mods/ysmu-3.1__yagp__.jar","type":"blob","sha":"mod-hash","size":12},
+			{"path":"mods/ysmu-3.1__yagp__.jar","type":"blob","sha":"` + migrationGitBlobHex("mod contents") + `","size":12},
 			{"path":"mods/__yagp__ysmu-3.1.jar","type":"blob","sha":"legacy-hash"},
 			{"path":"mods/Custom.jar","type":"blob","sha":"custom-hash"},
-			{"path":"config/中文 #.cfg","type":"blob","sha":"config-hash","size":13},
+			{"path":"config/中文 #.cfg","type":"blob","sha":"` + migrationGitBlobHex("config contents") + `","size":13},
 			{"path":"README.md","type":"blob","sha":"docs-hash"},
 			{"path":"config/subdir","type":"tree","sha":"subtree-hash"}
 		]}`), nil
@@ -299,8 +299,54 @@ func TestGitTreeManifestPinsAndEscapesRawURLs(t *testing.T) {
 		t.Fatalf("mod URL does not pin revision: %s", manifest.Files[0].URL)
 	}
 	wantConfigURL := "https://raw.githubusercontent.com/owner/repo/" + revision + "/config/%E4%B8%AD%E6%96%87%20%23.cfg"
-	if manifest.Files[1].URL != wantConfigURL || manifest.Files[1].GitSHA != "config-hash" {
+	if manifest.Files[1].URL != wantConfigURL || manifest.Files[1].GitSHA != migrationGitBlobHex("config contents") {
 		t.Fatalf("escaped config entry = %+v", manifest.Files[1])
+	}
+}
+
+func TestGitTreeManifestRejectsMissingOrInvalidPayloadHash(t *testing.T) {
+	for _, hash := range []string{"", "not-a-hash", strings.Repeat("g", 40)} {
+		t.Run(fmt.Sprintf("hash_%s", hash), func(t *testing.T) {
+			client := &http.Client{Transport: migrationRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/repos/owner/repo/commits/HEAD" {
+					return migrationJSONResponse(`{"sha":"commit-revision","commit":{"tree":{"sha":"revision"}}}`), nil
+				}
+				return migrationJSONResponse(`{"sha":"revision","tree":[{"path":"config/test.cfg","type":"blob","sha":"` + hash + `"}]}`), nil
+			})}
+			if _, _, err := fetchRepoTreeManifest(context.Background(), client, "owner/repo"); err == nil || !strings.Contains(err.Error(), "Git Blob SHA-1") {
+				t.Fatalf("invalid payload hash accepted: hash=%q err=%v", hash, err)
+			}
+		})
+	}
+}
+
+func TestGitTreeManifestValidatesOnlySelectedPayloads(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		path      string
+		wantError bool
+	}{
+		{"ignored document", "docs/notes:en.txt", false},
+		{"selected config", "config/notes:en.txt", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: migrationRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/repos/owner/repo/commits/HEAD" {
+					return migrationJSONResponse(`{"sha":"commit-revision","commit":{"tree":{"sha":"revision"}}}`), nil
+				}
+				return migrationJSONResponse(`{"sha":"revision","tree":[{"path":"` + tc.path + `","type":"blob"},{"path":"config/keep.cfg","type":"blob","sha":"` + migrationGitBlobHex("keep") + `"}]}`), nil
+			})}
+			manifest, _, err := fetchRepoTreeManifest(context.Background(), client, "owner/repo")
+			if tc.wantError {
+				if err == nil || !strings.Contains(err.Error(), tc.path) {
+					t.Fatalf("invalid selected path accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || manifest == nil || len(manifest.Files) != 1 || manifest.Files[0].Path != "config/keep.cfg" {
+				t.Fatalf("ignored document blocks selected payload: manifest=%+v err=%v", manifest, err)
+			}
+		})
 	}
 }
 
