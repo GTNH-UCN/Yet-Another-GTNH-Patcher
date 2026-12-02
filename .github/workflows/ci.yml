@@ -58,4 +58,17 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Run native filesystem and application tests
-        run: go test ./...
+        shell: bash
+        run: |
+          set +e
+          TEST_OUTPUT="$(go test ./... 2>&1)"
+          TEST_EXIT=$?
+          set -e
+          printf '%s\n' "$TEST_OUTPUT"
+          if [ "$TEST_EXIT" -ne 0 ]; then
+            TEST_OUTPUT="${TEST_OUTPUT//'%'/'%25'}"
+            TEST_OUTPUT="${TEST_OUTPUT//$'\r'/'%0D'}"
+            TEST_OUTPUT="${TEST_OUTPUT//$'\n'/'%0A'}"
+            printf '::error title=Windows Go tests::%s\n' "$TEST_OUTPUT"
+          fi
+          exit "$TEST_EXIT"
