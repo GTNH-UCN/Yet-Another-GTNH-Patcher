@@ -46,7 +46,7 @@ git push origin refs/tags/v2.0.1
 
 `version_policy=keep` 不修改 `version.json`；`optional/prompt/force` 在附件公开后更新 main 的版本策略和当前更新日志。`cmd/release-policy` 读取当前策略及变更条目 JSON，只向 stdout 输出校验后的候选；复用客户端 SemVer 和三档策略校验，禁止降低 `latest_version`。工作流发布前预检一次，发布后再次读取最新 main 校验，推送遇到并发更新会失败，不强推覆盖。
 
-Release 已公开后若策略更新失败，保留产物，通过单独审阅的 `version.json` 提交完成策略调整。不能为了补改策略而重跑公开版本的发布工作流。此次新增保护仍须在获准的新版本上验证真实 GitHub Actions 行为，本地测试不等于完成一次发布。
+Release 已公开后若策略更新失败，保留产物，通过单独审阅的 `version.json` 提交完成策略调整。不能为了补改策略而重跑公开版本的发布工作流。本地测试不等于完成一次发布；v2.0.1 的实际发布验证见文末。
 
 ## 发布验收
 
@@ -84,3 +84,11 @@ Patch 的清单生成、空目录声明和验证命令以独立仓库 README 为
 用户已运行本地预览包并确认跑通，授权发布 v2.0.1 及强制升级；随后追加附件统一带版本号、按 1.0 → 2.0.1 编写更新日志、移除旧 Mod 管理兼容残留。先完成这些改动及连续两轮无新增问题的复审，再推送源码和新的签名标签。工作流的 Windows 原生测试、Linux race 和四目标构建通过后发布；下载核验全部九个附件及压缩包内容，再单独提交并推送 `version.json`，将 latest、prompt、force 都设为 `2.0.1`，下载页指向该 Release。
 
 本次只改变本地客户端的 Mod 管理记录和发布产物命名，不删除玩家配置或旧远端 Release；`version.json` 在产物验收完成前保持原值。
+
+## 2.0.1 发布验收（2026-12-03）
+
+- [v2.0.1 Release](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/releases/tag/v2.0.1) 已公开。签名标签指向 `5cf300fa777de308cc15d07255ee02ecd5088275`，不移动既有 v2.0.0。
+- [源码 CI](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/actions/runs/47068593583) 与 [Release 工作流](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/actions/runs/47069552854) 均成功，包含原生 Windows 测试、Linux race、vet、发布保护和四目标构建。
+- 经代理下载九个版本化附件，逐一匹配 GitHub API digest；八个产物同时匹配版本化 SHA256SUMS，四个压缩包内只有对应的同名程序，且与独立附件字节一致。Linux amd64 实际运行输出 `yagp v2.0.1 (commit: 5cf300f, built: 2026-12-03_16:47:38_CST)`。
+- 产物验收后单独更新 `version.json`：latest、prompt、force 均为 `2.0.1`，下载页指向 v2.0.1。旧版取得新策略后强制提示升级；客户端仍由用户下载替换，不自动安装自身。
+- 更新日志直接汇总 1.0 → 2.0.1 的用户可见变化；开发中缺陷及复审证据只记于 [REVIEW_2.0.md](REVIEW_2.0.md)。用户已确认预览包跑通；按要求未重复 Patch 全仓下载和整包同步。ARM64 实机、UNC 共享等未验证边界见复审记录。

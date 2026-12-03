@@ -2,6 +2,8 @@
 
 本文件保留 2026-12-03 的评审基线，并在文末记录两路评审复核后的修补与验证。用户批准的 review-fix-commit 循环已达到连续两轮无新增可操作问题，修补已本地提交；该阶段未发布。后续 v2.0.1 授权与追加复审见文末，本地修补不属于已公开的 v2.0.0。
 
+最新交付：v2.0.1 已按用户后续授权发布并完成九附件验收；本次策略提交将三档版本统一设为 2.0.1。下文“暂停”“未发布”等表述保留对应阶段的历史状态，当前发布证据见文末及 [发布指南](RELEASING.md)。
+
 ## 仓库与评审基线
 
 | 项目 | 本机工作区 | 代码或资源基线 |
@@ -167,3 +169,17 @@ v2.0.0 的 [Release 工作流](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patc
 本次追加后重新进行 review-fix，连续两轮无新增可操作问题后才能进入已授权的发布步骤。此前两轮无问题仅作为旧基线证据，不替代这次复审。最终强制升级策略在产物验收后单独提交。
 
 追加改动的发布前验证：全套 `go test ./...`、`go vet ./...`、Windows/Linux × amd64/arm64 构建通过；发布 Python 6 项通过（新增执行实际打包命令的版本化命名、上传集合、压缩内容和摘要验证），Release YAML/Bash 语法与差异检查通过。用户预览验收之外的 Windows 原生/race 将由发布工作流再次验证。
+
+### 追加需求复审与 Windows 原生验证
+
+- 附件命名、用户更新日志和旧受管名单移除已完成两轮独立只读复审，无新增可操作问题。随后将大小写依赖测试改用生产 `removalEntries` 返回的规范化路径键，再次完成两轮复审。
+- 提交 `6e4b147` 的原生 Windows CI 揭示 Junction 未被 `filepath.EvalSymlinks` 展开，以及测试把 POSIX 的“目录链接/..”语义套用于 Windows。修正使用 Windows 只读元数据句柄取得最终路径；实例根、安装目标和删除依赖共用解析器，仍保留边界检查及 `os.Root` 访问约束。
+- 初轮复核发现旧 Windows 的长路径输入需要扩展前缀；补齐 DOS/UNC 前缀和超过 260 字符的 Junction 用例后，两位评审者依次完成独立只读复审，连续两轮未发现新问题。非 Windows 保留原解析行为；Windows 断链在预检时拒绝，未跳过 Junction 测试。
+- 最终源码提交 `5cf300fa777de308cc15d07255ee02ecd5088275` 的 [CI](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/actions/runs/47068593583) 成功：Windows 原生测试、Linux race、vet、发布保护测试及四目标构建均通过。签名标签 `v2.0.1` 指向此提交，维护者签名已验证。
+- 本次原生 CI 补齐 Windows Junction、大小写及只读路径的自动化验证，不等于所有 Windows 版本和存储环境实测。UNC 实际共享、Windows 8.3 短路径、Linux 大小写不敏感卷、ARM64 实机与 Windows Terminal 人工视觉检查仍未验证。用户已确认预览包跑通，并明确无需重复 Patch 全仓下载或整包同步；本次未进行这些耗时测试，也未操作真实玩家实例。
+
+### v2.0.1 产物验收与强制升级交付
+
+[Release 工作流](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/actions/runs/47069552854) 全部成功，[v2.0.1](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/releases/tag/v2.0.1) 已公开。经现有代理下载全部九个版本化附件，大小和 GitHub API SHA-256 摘要全部匹配；校验清单覆盖且只覆盖八个产物，四个压缩包内同名二进制与独立附件逐字节一致。Linux amd64 实际启动报告版本 `2.0.1`、提交 `5cf300f`。下载实测约 2.82–7.04 MiB/s（不计小型校验清单）。本机验收报告保存在 `/tmp/yagp201-verified-9hzq_cuz/verification.json`，该临时路径不作为长期依赖。
+
+随后用 `cmd/release-policy` 根据现有策略生成并校验强制升级配置，三档版本统一为 `2.0.1`，下载页指向已验收 Release，更新说明仅包含 CHANGELOG 的七条用户变化。以维护者身份单独提交策略和本次记录，不重发或移动已公开版本。Patch 仓库保持 `aa716ee`，资源及 manifest 与 Mod 调整提交 `1c07007` 一致。

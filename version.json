@@ -1,12 +1,15 @@
 {
-  "latest_version": "1.0.0",
-  "prompt_version": "1.0.0",
-  "force_version": "1.0.0",
-  "release_url": "https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/releases/tag/v1.0.0",
+  "latest_version": "2.0.1",
+  "prompt_version": "2.0.1",
+  "force_version": "2.0.1",
+  "release_url": "https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/releases/tag/v2.0.1",
   "changelog": [
-    "恢复卡片式界面；主菜单 1 一键更新、2 汉化、3 Patch",
-    "更新前完成补丁预检与确认，修复旧 Mod 清理和内部链接处理",
-    "修复下载、代理、版本检测及配置和状态保存问题",
-    "改善目录选择、粘贴、取消任务和退出清理体验"
+    "Patch 改为从仓库 main 的固定提交读取完整清单和资源，无需发布补丁 Release；按 SHA-256 和大小仅下载缺失、变化或损坏的文件。",
+    "完整管理 mods 目录中的原包 Mod、附属 Mod 及资源，支持升级、降级和移除；不再依赖文件名标记、手工接管名单或旧版受管文件记录。",
+    "递归还原子目录、库、音效和显式空目录；同步清单中的配置，保留清单外的额外配置。",
+    "Release 可执行文件、压缩包、包内程序和校验清单统一携带版本号，便于识别与替换。",
+    "清单外文件逐项选择删除或忽略，默认删除、焦点默认继续；忽略选择保存到本地 mods/.yagcignore，之后不重复询问。",
+    "全部下载校验后，备份将被替换或删除的旧文件并记录操作，失败时提供手动恢复资料；不提供自动回滚。",
+    "保留现有卡片界面，展示本地与远端 Patch 提交；完整信息可在日志查看，命令行诊断增加 Patch 清单检查。"
   ]
 }
