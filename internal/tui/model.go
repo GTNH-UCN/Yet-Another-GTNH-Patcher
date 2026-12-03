@@ -73,13 +73,13 @@ type Model struct {
 	// 主菜单光标
 	menuCursor int
 
-	// 接管确认仅对当前任务、当前实例和展示过的文件名有效。
-	legacyMods     []string
-	legacyTask     string
-	legacyScroll   int
-	legacyContinue bool
-	clearManaged   bool
-	prepared       *patcher.PreparedModPatch
+	// 删除选择仅对本次准备结果有效；光标等于文件数时位于底部“继续”。
+	removalPaths  []string
+	removalIgnore []bool
+	preparedTask  string
+	removalScroll int
+	removalCursor int
+	prepared      *patcher.PreparedModPatch
 
 	// 设置页表单状态
 	settingField     int // 0: 代理模式, 1: 自定义代理地址, 2: 下载并发线程数, 3: 过滤说明文档, 4: Mod/Config 仓库

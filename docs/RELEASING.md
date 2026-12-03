@@ -1,6 +1,6 @@
 # 客户端发布指南
 
-客户端仓库为 `GTNH-UCN/Yet-Another-GTNH-Patcher`。补丁资源及其自动发布由独立的 `GTNH-UCN/GTNH2026-Patch` 仓库维护，两者不共用版本号或发布标签。
+客户端仓库为 `GTNH-UCN/Yet-Another-GTNH-Patcher`。补丁资源及 main 清单校验由独立的 `GTNH-UCN/GTNH2026-Patch` 仓库维护，两者不共用版本号或发布标签。
 
 ## 发布前准备
 
@@ -52,6 +52,12 @@ git push origin refs/tags/v1.0.0
 - 在匹配的系统上运行 `--version`，核对版本号、目标提交及构建时间；交叉构建不代替 Windows 或 ARM64 实机体验验证。
 - 查询公开 `version.json`，核对三档策略和下载页面；旧版升级提示应指向可下载的新 Release。
 
-更新客户端只替换可执行文件；不删除用户配置、`.yagp-state.json` 或游戏资源。补丁回滚需要玩家自己的实例备份，客户端 Release 不包含游戏文件备份。
+更新客户端只替换可执行文件；不删除用户配置、`.yagp-state.json` 或游戏资源。Patch 失败可按实例 `.yagp-backups/` 的记录手动恢复相关文件；汉化及整个实例恢复仍需要玩家自己的备份，客户端 Release 不包含游戏文件备份。
 
 CI 与 Release 均运行 Windows 原生测试，覆盖链接、只读文件与大小写行为；Linux 执行竞态测试。CI 与 Release 都构建 Windows/Linux × amd64/arm64 四个目标。
+
+## 2.0 协议切换
+
+先联合验证客户端与完整 Patch 清单，随后推送 Patch main（包括由自动 Release 改为仅校验的工作流），保留现有旧 Release。再推送客户端 main 和 v2.0.0 标签，等待四平台产物、Windows 原生测试及 Linux 检查完成。验证发布下载和新版 Patch 同步后，使用维护者身份单独提交 version.json 的强制升级策略。不得在可下载产物就绪前提高最低版本。
+
+Patch 的清单生成、空目录声明和验证命令以独立仓库 README 为准。只发布 main 的清单与资源，不再上传逐文件 Release 附件。

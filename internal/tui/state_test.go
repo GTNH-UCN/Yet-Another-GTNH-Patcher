@@ -324,7 +324,7 @@ func TestLongConfirmationNeverApprovesHiddenList(t *testing.T) {
 	m, p := preparedTestModel(t, true)
 	next, _ := m.Update(taskDoneMsg{generation: m.taskGeneration, taskKind: "modpatch", prepared: p})
 	m = next.(Model)
-	m.legacyMods = []string{strings.Repeat("long-name-", 23) + "__yagp__.jar", strings.Repeat("另一个模组", 30) + "__yagp__.jar"}
+	m.removalPaths = []string{strings.Repeat("long-name-", 23) + "__yagp__.jar", strings.Repeat("另一个模组", 30) + "__yagp__.jar"}
 	next, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m = next.(Model)
 	view := m.View()
@@ -332,17 +332,17 @@ func TestLongConfirmationNeverApprovesHiddenList(t *testing.T) {
 		t.Fatal("long confirmation exceeds terminal")
 	}
 	if strings.Contains(view, "请放大终端") {
-		next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+		next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 		if cmd != nil || next.(Model).prepared == nil {
 			t.Fatal("hidden list was approved")
 		}
 	}
 	// 超长单行无法完整展示时仍须关闭确认路径。
-	m.legacyMods = []string{strings.Repeat("非常长", 300)}
+	m.removalPaths = []string{strings.Repeat("非常长", 300)}
 	if !m.windowTooSmall() {
 		t.Fatal("fixture must exceed available space")
 	}
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if cmd != nil || next.(Model).prepared == nil {
 		t.Fatal("overflow fallback invisibly approved deletion")
 	}

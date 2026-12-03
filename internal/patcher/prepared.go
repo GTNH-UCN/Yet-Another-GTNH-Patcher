@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,330 +15,501 @@ import (
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/proxy"
 )
 
-// PreparedModPatch 固定一次远端快照及确认名单。调用方在取消、完成或丢弃计划时必须 Close。
-// GameDir 和确认名单供界面展示；执行依据使用内部副本，调用方修改展示字段不会扩大授权。
+// PreparedModPatch 固定清单、本地文件身份和待删除列表；调用方在结束或取消时必须 Close。
+// RemovalPaths 是 mods 相对路径的展示副本，修改它不会扩大执行范围。
 type PreparedModPatch struct {
-	GameDir           string
-	LegacyNames       []string
-	ClearManagedNames []string
-	root              *instanceRoot
-	check             ModPatchCheck
-	proxyState        proxy.State
-	threads           int
-	excludeRootDocs   bool
-	legacyNames       []string
-	removalNames      []string
-	remoteNames       []string
-	archiveEntries    []archiveEntry
-	archiveCloser     io.Closer
-	archiveTemp       string
-	closed            bool
+	GameDir        string
+	RemovalPaths   []string
+	root           *instanceRoot
+	check          ModPatchCheck
+	proxyState     proxy.State
+	threads        int
+	removalPaths   []string
+	ignored        []string
+	ignoreIdentity fileIdentity
+	local          map[string]fileIdentity
+	targets        map[string]fileIdentity
+	closed         bool
 }
 
-// Close 释放准备阶段持有的目录、归档及临时下载资源；可重复调用。
+// Close 释放实例目录句柄，可重复调用。
 func (p *PreparedModPatch) Close() error {
 	if p == nil || p.closed {
 		return nil
 	}
 	p.closed = true
-	var errs []error
-	if p.archiveCloser != nil {
-		errs = append(errs, p.archiveCloser.Close())
-	}
-	if p.root != nil {
-		errs = append(errs, p.root.root.Close())
-	}
-	if p.archiveTemp != "" {
-		errs = append(errs, os.RemoveAll(p.archiveTemp))
-	}
-	return errors.Join(errs...)
+	return p.root.root.Close()
 }
 
-// PrepareModPatch 在实例写入前固定远端快照，检查路径、只读目标、替代关系并生成本次确认名单。
-// 归档模式仅在系统临时目录下载并读取条目；成功返回后资源所有权移交调用方。
-func PrepareModPatch(ctx context.Context, proxyState proxy.State, threads int, check ModPatchCheck, gameDir string, excludeRootDocs bool, onProgress func(StageProgress)) (prepared *PreparedModPatch, err error) {
+// PrepareModPatch 只读预检完整快照并生成删除候选，不写入忽略名单或游戏文件。
+func PrepareModPatch(ctx context.Context, proxyState proxy.State, threads int, check ModPatchCheck, gameDir string) (prepared *PreparedModPatch, err error) {
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !check.Ready {
-		return nil, errors.New(check.StatusNote)
+	if !check.Ready || check.Mode != ModPatchManifest || check.manifest == nil {
+		return nil, errors.New("缺少可用的 v2 完整清单")
 	}
+	snapshot := *check.manifest
+	snapshot.Files = slices.Clone(snapshot.Files)
+	snapshot.Directories = slices.Clone(snapshot.Directories)
+	if err = validateManifest(&snapshot); err != nil {
+		return nil, err
+	}
+	check.manifest = &snapshot
 	root, err := openInstanceRoot(gameDir)
 	if err != nil {
 		return nil, err
 	}
 	root.modPatch = true
-	p := &PreparedModPatch{GameDir: root.path, root: root, check: check, proxyState: proxyState, threads: threads, excludeRootDocs: excludeRootDocs}
+	p := &PreparedModPatch{GameDir: root.path, root: root, check: check, proxyState: proxyState, threads: threads, targets: map[string]fileIdentity{}}
 	defer func() {
 		if prepared == nil {
 			err = errors.Join(err, p.Close())
 		}
 	}()
 	if _, err = LoadState(root.path); err != nil {
-		return nil, fmt.Errorf("读取补丁状态失败: %w", err)
-	}
-	switch check.Mode {
-	case ModPatchManifest, ModPatchGitTree:
-		if check.manifest == nil {
-			return nil, errors.New("缺少远端增量清单数据")
-		}
-		snapshot := *check.manifest
-		snapshot.Files = slices.Clone(check.manifest.Files)
-		p.check.manifest = &snapshot
-		if check.Mode == ModPatchManifest {
-			err = validateReleaseManifest(&snapshot)
-		} else {
-			err = validatePatchPaths(snapshot.Files)
-		}
-		if err != nil {
-			return nil, err
-		}
-		for _, file := range snapshot.Files {
-			if name, ok := extractManagedModName(file.Path); ok {
-				p.remoteNames = append(p.remoteNames, name)
-			}
-		}
-	case ModPatchArchive:
-		if check.asset == nil {
-			return nil, errors.New("缺少远端补丁压缩包元数据")
-		}
-		asset := *check.asset
-		p.check.asset = &asset
-		p.archiveTemp, err = os.MkdirTemp("", "yagp-modpatch-*")
-		if err != nil {
-			return nil, err
-		}
-		archivePath := filepath.Join(p.archiveTemp, filepath.Base(asset.Name))
-		err = netclient.DownloadAsset(ctx, proxyState, threads, asset, archivePath, func(report netclient.ProgressReport) {
-			if onProgress == nil {
-				return
-			}
-			pct := 0.0
-			if report.Total > 0 {
-				pct = float64(report.Downloaded) / float64(report.Total)
-			}
-			onProgress(StageProgress{Stage: "download", Description: "正在准备补丁包 " + asset.Name, Percent: pct, BytesDone: report.Downloaded, BytesTotal: report.Total, BytesPerSec: report.BytesPerSec, Threads: report.Threads})
-		})
-		if err != nil {
-			return nil, err
-		}
-		p.archiveEntries, p.archiveCloser, err = readArchiveEntries(archivePath)
-		if err != nil {
-			return nil, err
-		}
-		p.archiveEntries, err = prepareArchiveEntries(p.archiveEntries, ExtractOptions{ExcludeRootDocs: excludeRootDocs}, true)
-		if err != nil {
-			return nil, err
-		}
-		for _, entry := range p.archiveEntries {
-			if !entry.isDir && !entry.skipped {
-				if name, ok := extractManagedModName(entry.relPath); ok {
-					p.remoteNames = append(p.remoteNames, name)
-				}
-			}
-		}
-	default:
-		return nil, fmt.Errorf("未知的补丁同步模式: %s", check.Mode)
-	}
-	sort.Strings(p.remoteNames)
-	// 零受管快照仅清理已受管文件，不接管任何普通手动模组。
-	if len(p.remoteNames) > 0 {
-		p.legacyNames, err = DetectLegacyMods(root.path)
-		if err != nil {
-			return nil, err
-		}
-		if _, err = legacyReplacements(p.legacyNames, p.remoteNames); err != nil {
-			return nil, err
-		}
-	}
-	p.removalNames, err = managedRemovalNames(root, p.remoteNames)
-	if err != nil {
 		return nil, err
 	}
-	if err = p.preflight(ctx); err != nil {
+	if p.ignored, p.ignoreIdentity, err = readIgnore(ctx, root); err != nil {
 		return nil, err
 	}
-	p.LegacyNames = slices.Clone(p.legacyNames)
-	if len(p.remoteNames) == 0 {
-		p.ClearManagedNames = slices.Clone(p.removalNames)
+	if p.local, err = scanMods(ctx, root); err != nil {
+		return nil, err
+	}
+	p.removalPaths = removalCandidates(p.local, &snapshot, p.ignored)
+	p.RemovalPaths = slices.Clone(p.removalPaths)
+	resolvedTargets := map[string]string{}
+	for _, file := range snapshot.Files {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		id, e := identify(ctx, root, file.Path)
+		if e != nil {
+			return nil, e
+		}
+		p.targets[file.Path] = id
+		resolved, e := payloadTarget(root, file.Path)
+		if e != nil {
+			return nil, e
+		}
+		key := instancePathKey(resolved)
+		if previous, ok := resolvedTargets[key]; ok {
+			return nil, fmt.Errorf("补丁路径指向同一目标: %s 与 %s", previous, file.Path)
+		}
+		resolvedTargets[key] = file.Path
+		if id.info != nil && (!strings.EqualFold(id.digest, file.SHA256) || id.size != file.Size) {
+			if e = root.checkWritableTarget(file.Path); e != nil {
+				return nil, e
+			}
+		}
+	}
+	for _, dir := range snapshot.Directories {
+		if _, e := payloadTarget(root, dir); e != nil {
+			return nil, e
+		}
+		info, e := root.stat(dir)
+		if e == nil && !info.IsDir() {
+			return nil, fmt.Errorf("目录目标已是文件: %s", dir)
+		}
+		if e != nil && !errors.Is(e, os.ErrNotExist) {
+			return nil, e
+		}
+	}
+	if err = root.checkWritableTarget(StateFileName); err != nil {
+		return nil, err
 	}
 	return p, nil
 }
 
-// checkRemovalDependencies 在准备及删除前分别检查，防止保留文件依赖将被清理的链接项。
-func (p *PreparedModPatch) checkRemovalDependencies() error {
-	removals, err := p.root.removalEntries(append(slices.Clone(p.removalNames), p.legacyNames...))
+// RefreshPreparedAfterTranslation 在一键汉化成功后重新预检目标，保持固定清单与删除授权不变。
+// 汉化可能覆盖配置，因此只允许目标身份刷新；忽略名单及清理候选发生变化仍须重新确认。
+func RefreshPreparedAfterTranslation(ctx context.Context, p *PreparedModPatch) error {
+	if p == nil || p.closed {
+		return errors.New("补丁计划已关闭或不存在")
+	}
+	if err := p.recheck(ctx, false); err != nil {
+		return err
+	}
+	next, err := PrepareModPatch(ctx, p.proxyState, p.threads, p.check, p.GameDir)
 	if err != nil {
 		return err
 	}
-	if len(removals) == 0 {
-		return nil
+	defer next.Close()
+	if !sameNames(next.removalPaths, p.removalPaths) || !sameIdentity(next.ignoreIdentity, p.ignoreIdentity) {
+		return errors.New("汉化后清理候选或忽略列表已变化，请重新确认")
 	}
-	if p.check.Mode == ModPatchArchive {
-		for _, entry := range p.archiveEntries {
-			if !entry.isDir && !entry.skipped {
-				if err := p.root.checkRemovalDependency(entry.relPath, removals); err != nil {
-					return err
-				}
+	for _, name := range p.removalPaths {
+		if !sameIdentity(next.local[name], p.local[name]) {
+			return fmt.Errorf("汉化后待清理文件 %s 已变化", name)
+		}
+	}
+	p.targets = next.targets
+	p.local = next.local
+	return nil
+}
+
+func (p *PreparedModPatch) recheck(ctx context.Context, targets bool) error {
+	ignored, id, err := readIgnore(ctx, p.root)
+	if err != nil {
+		return err
+	}
+	if !sameNames(ignored, p.ignored) || !sameIdentity(id, p.ignoreIdentity) {
+		return errors.New("实例已变化：忽略列表已修改，请重新检查")
+	}
+	local, err := scanMods(ctx, p.root)
+	if err != nil {
+		return err
+	}
+	if !sameNames(removalCandidates(local, p.check.manifest, p.ignored), p.removalPaths) {
+		return errors.New("实例已变化：待清理文件列表已修改，请重新确认")
+	}
+	for _, name := range p.removalPaths {
+		if !sameIdentity(local[name], p.local[name]) {
+			return fmt.Errorf("实例已变化：待清理文件 %s 已修改", name)
+		}
+	}
+	// 已忽略文件也参与身份校验，避免后台替换链接改变清理安全性。
+	for _, name := range p.ignored {
+		remote := false
+		for _, file := range p.check.manifest.Files {
+			if instancePathKey(file.Path) == instancePathKey("mods/"+name) {
+				remote = true
+				break
 			}
 		}
-	} else {
-		for _, file := range p.check.manifest.Files {
-			if err := p.root.checkRemovalDependency(file.Path, removals); err != nil {
-				return err
+		if remote {
+			continue
+		}
+		if !sameIdentity(local[name], p.local[name]) {
+			return fmt.Errorf("实例已变化：忽略文件 %s 已修改", name)
+		}
+	}
+	if targets {
+		for rel, original := range p.targets {
+			current, e := identify(ctx, p.root, rel)
+			if e != nil {
+				return e
+			}
+			if !sameIdentity(current, original) {
+				return fmt.Errorf("实例已变化：目标 %s 已修改", rel)
 			}
 		}
 	}
 	return nil
 }
 
-func (p *PreparedModPatch) preflight(ctx context.Context) error {
-	if err := p.checkRemovalDependencies(); err != nil {
+func (p *PreparedModPatch) checkDependencies(deleted []string) error {
+	removals, err := p.root.removalEntries(deleted)
+	if err != nil {
 		return err
 	}
-	if p.check.Mode == ModPatchArchive {
-		if err := preflightArchiveTargets(ctx, p.root, p.archiveEntries, true); err != nil {
-			return err
-		}
-	} else {
-		targets := make(map[string]string)
-		for _, file := range p.check.manifest.Files {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			resolved, err := p.root.resolve(file.Path)
-			if err != nil {
-				return fmt.Errorf("检查路径 %s 失败: %w", file.Path, err)
-			}
-			key := strings.ToLower(resolved)
-			if previous, ok := targets[key]; ok {
-				return fmt.Errorf("补丁路径指向同一目标: %s 与 %s", previous, file.Path)
-			}
-			targets[key] = file.Path
-			info, err := p.root.root.Stat(resolved)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("检查文件 %s 失败: %w", file.Path, err)
-			}
-			if !info.Mode().IsRegular() {
-				return fmt.Errorf("目标不是普通文件: %s", file.Path)
-			}
-			if info.Mode().Perm()&0222 == 0 {
-				matched, _, err := p.root.matches(file.Path, file.SHA256, file.GitSHA)
-				if err != nil {
-					return err
-				}
-				if !matched {
-					return fmt.Errorf("目标文件为只读，请先自行调整权限: %s", file.Path)
-				}
-			}
+	keep := map[string]bool{}
+	for _, file := range p.check.manifest.Files {
+		keep[file.Path] = true
+	}
+	deletedSet := map[string]bool{}
+	for _, name := range deleted {
+		deletedSet[name] = true
+	}
+	for name := range p.local {
+		if !deletedSet[name] {
+			keep["mods/"+name] = true
 		}
 	}
-	for _, name := range append(slices.Clone(p.removalNames), p.legacyNames...) {
-		if err := p.root.checkWritableTarget("mods/" + name); err != nil {
+	for rel := range keep {
+		if err = p.root.checkRemovalDependency(rel, removals); err != nil {
 			return err
 		}
 	}
-	return p.root.checkWritableTarget(StateFileName)
+	return nil
 }
 
-func sameNames(left, right []string) bool {
-	left = slices.Clone(left)
-	right = slices.Clone(right)
-	sort.Strings(left)
-	sort.Strings(right)
-	return slices.Equal(left, right)
+// acceptInstalledAliases 更新由本次受控替换改变内容的本地别名，仍核实链接本身及解析目标未变。
+func (p *PreparedModPatch) acceptInstalledAliases(ctx context.Context, file PatchManifestFile) error {
+	installed, err := identify(ctx, p.root, file.Path)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(installed.digest, file.SHA256) || installed.size != file.Size {
+		return fmt.Errorf("安装后校验失败: %s", file.Path)
+	}
+	for name, prior := range p.local {
+		if prior.resolved != installed.resolved {
+			continue
+		}
+		current, err := identify(ctx, p.root, "mods/"+name)
+		if err != nil {
+			return err
+		}
+		if current.resolved != prior.resolved || current.link != prior.link || !strings.EqualFold(current.digest, file.SHA256) || current.size != file.Size {
+			return fmt.Errorf("安装期间本地别名 %s 已变化", name)
+		}
+		if prior.link != "" {
+			if !os.SameFile(prior.info, current.info) {
+				return fmt.Errorf("安装期间链接 %s 已替换", name)
+			}
+		} else if !os.SameFile(current.info, installed.info) {
+			return fmt.Errorf("安装期间文件别名 %s 已替换", name)
+		}
+		p.local[name] = current
+	}
+	return nil
 }
 
-// ApplyPreparedModPatch 应用已准备且已确认的快照；只删除计划中固定的文件名。
-// 调用方负责 Close。安装不是全实例事务，错误返回时统计保留已经完成的操作。
-func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, approvedLegacyNames, approvedClearManagedNames []string, onProgress func(StageProgress)) (SyncStats, error) {
+type stagedFile struct {
+	entry   PatchManifestFile
+	path    string
+	existed bool
+}
+
+func (p *PreparedModPatch) stage(ctx context.Context, temp string, progress func(StageProgress)) ([]stagedFile, SyncStats, error) {
 	var stats SyncStats
+	var pending []stagedFile
+	for _, file := range p.check.manifest.Files {
+		if name, ok := modRelativePath(file.Path); ok {
+			stats.ModFiles = append(stats.ModFiles, name)
+		}
+		id := p.targets[file.Path]
+		if id.info != nil && strings.EqualFold(id.digest, file.SHA256) && id.size == file.Size {
+			stats.Unchanged++
+			continue
+		}
+		pending = append(pending, stagedFile{entry: file, path: filepath.Join(temp, fmt.Sprint(len(pending))), existed: id.info != nil})
+	}
+	client := netclient.NewHTTPClient(p.proxyState, 0)
+	for i, item := range pending {
+		if err := ctx.Err(); err != nil {
+			return nil, stats, err
+		}
+		threads := p.threads
+		if item.entry.Size == 0 {
+			threads = 1
+		}
+		err := netclient.DownloadURL(ctx, client, threads, item.entry.URL, item.entry.SHA256, item.path, func(report netclient.ProgressReport) {
+			if progress != nil {
+				fraction := 0.0
+				if report.Total > 0 {
+					fraction = float64(report.Downloaded) / float64(report.Total)
+				}
+				progress(StageProgress{Stage: "download", Description: fmt.Sprintf("下载 (%d/%d): %s", i+1, len(pending), item.entry.Path), Percent: 0.85 * (float64(i) + fraction) / float64(len(pending)), BytesDone: report.Downloaded, BytesTotal: report.Total, BytesPerSec: report.BytesPerSec, Threads: report.Threads})
+			}
+		})
+		if err != nil {
+			return nil, stats, fmt.Errorf("下载 %s 失败: %w", item.entry.Path, err)
+		}
+		info, err := os.Stat(item.path)
+		if err != nil {
+			return nil, stats, err
+		}
+		if info.Size() != item.entry.Size {
+			return nil, stats, fmt.Errorf("文件 %s 大小不符", item.entry.Path)
+		}
+	}
+	return pending, stats, nil
+}
+
+// ApplyPreparedModPatch 只应用精确划分为删除及忽略的确认列表。
+// 先校验全部下载并持久备份，再写入忽略名单、安装、清理；失败保留备份供人工恢复。
+func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, deleted, ignored []string, progress func(StageProgress)) (stats SyncStats, err error) {
 	if p == nil || p.closed {
 		return stats, errors.New("补丁计划已关闭或不存在")
 	}
-	if err := ctx.Err(); err != nil {
+	if err = ctx.Err(); err != nil {
 		return stats, err
 	}
-	if !sameNames(p.legacyNames, approvedLegacyNames) {
-		return stats, errors.New("尚未确认完整的手动模组接管名单，请重新确认")
+	partition := append(slices.Clone(deleted), ignored...)
+	if !sameNames(partition, p.removalPaths) {
+		return stats, errors.New("删除与忽略选择必须精确覆盖本次候选列表")
 	}
-	if len(p.remoteNames) == 0 && !sameNames(p.removalNames, approvedClearManagedNames) {
-		return stats, errors.New("清空受管模组的精确文件名单尚未确认")
+	if err = p.recheck(ctx, true); err != nil {
+		return stats, err
 	}
-	if len(p.remoteNames) > 0 {
-		current, err := DetectLegacyMods(p.root.path)
+	if err = p.checkDependencies(deleted); err != nil {
+		return stats, err
+	}
+	deleted, err = p.orderDeletions(deleted)
+	if err != nil {
+		return stats, err
+	}
+	for _, name := range deleted {
+		if err = p.root.checkWritableTarget("mods/" + name); err != nil {
+			return stats, err
+		}
+	}
+	merged := append(slices.Clone(p.ignored), ignored...)
+	sort.Strings(merged)
+	merged = slices.Compact(merged)
+	ignoreChanged := !sameNames(merged, p.ignored)
+	if ignoreChanged {
+		if err = p.root.checkWritableTarget(IgnorePath); err != nil {
+			return stats, err
+		}
+	}
+	temp, err := os.MkdirTemp("", "yagp-modpatch-*")
+	if err != nil {
+		return stats, err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(temp)) }()
+	pending, stats, err := p.stage(ctx, temp, progress)
+	if err != nil {
+		return stats, err
+	}
+	if err = p.recheck(ctx, true); err != nil {
+		return stats, err
+	}
+	if err = p.checkDependencies(deleted); err != nil {
+		return stats, err
+	}
+	journal, err := p.backup(ctx, pending, deleted, ignoreChanged)
+	if journal != nil {
+		stats.BackupPath = journal.absolutePath
+	}
+	if err != nil {
+		return stats, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, journal.finish("failed", err.Error()))
+		}
+	}()
+	if err = p.recheck(ctx, true); err != nil {
+		return stats, err
+	}
+	if ignoreChanged {
+		content := ""
+		if len(merged) > 0 {
+			content = strings.Join(merged, "\n") + "\n"
+		}
+		if err = journal.before(IgnorePath); err != nil {
+			return stats, err
+		}
+		if _, err = p.root.writeStream(ctx, IgnorePath, strings.NewReader(content), false); err != nil {
+			return stats, err
+		}
+		if err = journal.after(IgnorePath); err != nil {
+			return stats, err
+		}
+		p.ignored = merged
+		_, p.ignoreIdentity, err = readIgnore(ctx, p.root)
 		if err != nil {
 			return stats, err
 		}
-		if !sameNames(current, p.legacyNames) {
-			return stats, errors.New("实例已变化，请重新确认手动模组名单")
+		// 新忽略项不再参与待清理扫描，但原候选身份继续由本次删除列表保护。
+		p.removalPaths = slices.Clone(deleted)
+	}
+	for _, dir := range p.check.manifest.Directories {
+		resolved, e := payloadTarget(p.root, dir)
+		if e != nil {
+			return stats, e
+		}
+		if err = p.root.root.MkdirAll(resolved, 0755); err != nil {
+			return stats, err
 		}
 	}
-	current, err := managedRemovalNames(p.root, p.remoteNames)
-	if err != nil {
+	for i, item := range pending {
+		if err = ctx.Err(); err != nil {
+			return stats, err
+		}
+		current, e := identify(ctx, p.root, item.entry.Path)
+		if e != nil {
+			return stats, e
+		}
+		if !sameIdentity(current, p.targets[item.entry.Path]) {
+			return stats, fmt.Errorf("实例已变化：安装目标 %s 已修改", item.entry.Path)
+		}
+		if _, err = payloadTarget(p.root, item.entry.Path); err != nil {
+			return stats, err
+		}
+		if err = journal.before(item.entry.Path); err != nil {
+			return stats, err
+		}
+		file, e := os.Open(item.path)
+		if e != nil {
+			return stats, e
+		}
+		_, err = p.root.writeStream(ctx, item.entry.Path, file, false)
+		err = errors.Join(err, file.Close())
+		if err != nil {
+			return stats, err
+		}
+		if err = p.acceptInstalledAliases(ctx, item.entry); err != nil {
+			return stats, err
+		}
+		if item.existed {
+			stats.Updated++
+		} else {
+			stats.Added++
+		}
+		if err = journal.after(item.entry.Path); err != nil {
+			return stats, err
+		}
+		if progress != nil {
+			progress(StageProgress{Stage: "install", Description: fmt.Sprintf("安装 (%d/%d): %s", i+1, len(pending), item.entry.Path), Percent: 0.85 + 0.12*float64(i+1)/float64(len(pending))})
+		}
+	}
+	if progress != nil {
+		progress(StageProgress{Stage: "cleanup", Description: "正在清理已确认的 Mod 文件", Percent: 0.98})
+	}
+	if err = p.recheck(ctx, false); err != nil {
 		return stats, err
 	}
-	if !sameNames(current, p.removalNames) {
-		return stats, errors.New("实例已变化，请重新确认受管模组清理名单")
-	}
-	if err = p.preflight(ctx); err != nil {
+	if err = p.checkDependencies(deleted); err != nil {
 		return stats, err
 	}
-	// 一键更新会先写入汉化状态，此处必须重新读取，不能用准备阶段的旧状态覆盖。
-	st, err := LoadState(p.root.path)
-	if err != nil {
-		return stats, fmt.Errorf("读取补丁状态失败: %w", err)
+	for _, name := range deleted {
+		if err = ctx.Err(); err != nil {
+			return stats, err
+		}
+		rel := "mods/" + name
+		current, e := identify(ctx, p.root, rel)
+		if e != nil {
+			return stats, e
+		}
+		if !sameIdentity(current, p.local[name]) {
+			return stats, fmt.Errorf("实例已变化：待删除文件 %s 已修改", name)
+		}
+		if _, err = payloadTarget(p.root, rel); err != nil {
+			return stats, err
+		}
+		if err = journal.before(rel); err != nil {
+			return stats, err
+		}
+		if err = p.root.remove(rel); err != nil {
+			return stats, err
+		}
+		stats.Removed++
+		if err = journal.after(rel); err != nil {
+			return stats, err
+		}
 	}
-	if p.check.Mode == ModPatchArchive {
-		stats, err = applyPreparedArchiveEntries(ctx, p.root, p.archiveEntries, ExtractOptions{ExcludeRootDocs: p.excludeRootDocs, IncrementalHash: true, OnProgress: func(processed, total int, rel string) {
-			if onProgress != nil && total > 0 {
-				onProgress(StageProgress{Stage: "extract", Description: fmt.Sprintf("安装补丁 (%d/%d): %s", processed, total, rel), Percent: float64(processed) / float64(total)})
-			}
-		}})
-	} else {
-		stats, err = syncFromManifest(ctx, p.proxyState, p.threads, *p.check.manifest, p.root, p.check.Mode == ModPatchManifest, onProgress)
+	if progress != nil {
+		progress(StageProgress{Stage: "verify", Description: "正在验证完整客户端文件", Percent: 0.99})
 	}
-	if err != nil {
-		return stats, err
+	if !isLocalModPatchClean(ctx, p.root.path, p.check.manifest) {
+		if e := ctx.Err(); e != nil {
+			return stats, e
+		}
+		return stats, errors.New("同步后文件验证未通过，未保存成功状态")
 	}
 	if err = ctx.Err(); err != nil {
 		return stats, err
 	}
-	current, err = managedRemovalNames(p.root, p.remoteNames)
+	state, err := LoadState(p.root.path)
 	if err != nil {
 		return stats, err
 	}
-	if !sameNames(current, p.removalNames) {
-		return stats, errors.New("实例已变化，请重新确认受管模组清理名单")
-	}
-	if err = p.checkRemovalDependencies(); err != nil {
-		return stats, err
-	}
-	removedLegacy, err := RemoveLegacyMods(ctx, p.root.path, p.legacyNames, p.remoteNames)
-	stats.LegacyRemoved = len(removedLegacy)
-	if err != nil {
-		return stats, err
-	}
-	if onProgress != nil {
-		onProgress(StageProgress{Stage: "cleanup", Description: "正在清理本次计划中的旧版受管模组...", Percent: 0.98})
-	}
-	removed, err := removeManagedNames(ctx, p.root, p.removalNames)
-	stats.Removed = len(removed)
-	if err != nil {
-		return stats, err
-	}
+	state.ModPatchRepo = p.check.Repo
+	state.ModPatchVersion = p.check.RemoteVersion
+	state.ModPatchUpdatedAt = time.Now()
+	state.ManagedMods = slices.Clone(stats.ModFiles)
 	if err = ctx.Err(); err != nil {
 		return stats, err
 	}
-	st.ModPatchRepo = p.check.Repo
-	st.ModPatchVersion = p.check.RemoteVersion
-	st.ModPatchUpdatedAt = time.Now()
-	st.ManagedMods = slices.Clone(p.remoteNames)
-	if err = SaveState(p.root.path, st); err != nil {
-		return stats, fmt.Errorf("保存补丁状态失败: %w", err)
+	if err = SaveState(p.root.path, state); err != nil {
+		return stats, err
+	}
+	if err = journal.finish("complete", ""); err != nil {
+		return stats, err
 	}
 	return stats, nil
 }

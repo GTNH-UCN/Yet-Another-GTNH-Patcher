@@ -16,7 +16,7 @@ func (m Model) View() string {
 	if m.screen == ScreenLogs {
 		return m.renderFullLogs()
 	}
-	if m.screen == ScreenLegacyMods && m.windowTooSmall() {
+	if m.screen == ScreenModRemoval && m.windowTooSmall() {
 		return m.renderSmallWindow()
 	}
 	if m.width < 60 || m.height < 20 {
@@ -27,7 +27,7 @@ func (m Model) View() string {
 
 // 仅删除确认页需要保证名单完整可见；普通页面空间不足不应禁用操作。
 func (m Model) windowTooSmall() bool {
-	if m.screen != ScreenLegacyMods {
+	if m.screen != ScreenModRemoval {
 		return false
 	}
 	if m.width < 60 || m.height < 20 {
@@ -49,8 +49,8 @@ func (m Model) renderMainContent() string {
 		body = m.renderForceUpdate(w)
 	case ScreenUpdateModal:
 		body = m.renderUpdateModal(w)
-	case ScreenLegacyMods:
-		body = m.renderLegacyMods(w)
+	case ScreenModRemoval:
+		body = m.renderModRemoval(w)
 	case ScreenGameDir:
 		body = m.renderGameDirWizard(w)
 	case ScreenSettings:
@@ -59,7 +59,7 @@ func (m Model) renderMainContent() string {
 		body = m.renderDashboard(w)
 	}
 	sections = append(sections, body)
-	if m.screen != ScreenLegacyMods {
+	if m.screen != ScreenModRemoval {
 		remaining := m.availableBodyHeight() - lipgloss.Height(body)
 		if logs := m.renderLogs(w, remaining); logs != "" {
 			sections = append(sections, logs)
@@ -403,13 +403,38 @@ func (m Model) renderSettings(width int) string {
 	return m.styles.CardFocused.Width(width - 2).Render(strings.Join(lines, "\n"))
 }
 
-func (m Model) legacyPageSize() int {
-	// 为顶栏、警示、确认按钮与页脚预留空间，长列表可滚动查看。
-	rows, width := max(1, m.height-17), max(1, m.cardWidth()-6)
-	start := max(0, min(m.legacyScroll, max(0, len(m.legacyMods)-1)))
+func (m Model) removalIntro(width int) []string {
+	inner := max(1, width-6)
+	return []string{
+		m.styles.SectionTitle.Render("选择清单外文件的处理方式"),
+		ansi.Wrap("以下文件不在客户端清单中，默认删除；自装文件可选择忽略。", inner, ""),
+		m.styles.WarnText.Render(ansi.Wrap("保留旧版可能造成重复 Mod；忽略不会跳过目标文件校验。", inner, "")),
+		"目标: " + truncateMiddle(m.confirmedDir.CleanedPath, max(1, inner-6)),
+	}
+}
+
+func (m Model) removalRow(index, width int) string {
+	choices := "[删除]  忽略"
+	if index < len(m.removalIgnore) && m.removalIgnore[index] {
+		choices = " 删除  [忽略]"
+	}
+	cursor := "  "
+	if m.removalCursor == index {
+		cursor = "▸ "
+	}
+	return ansi.Wrap(cursor+choices+"  "+m.removalPaths[index], max(1, width-6), "")
+}
+
+func (m Model) removalPageSize() int {
+	width := m.cardWidth()
+	intro := m.removalIntro(width)
+	// 汇总和继续按钮始终保留，文件名完整换行而非截断。
+	fixed := append(intro, "删除 0 · 忽略 0 · 显示 0–0 / 0", "▸ 继续")
+	rows := m.availableBodyHeight() - lipgloss.Height(m.styles.CardWarning.Width(width-2).Render(strings.Join(fixed, "\n")))
+	start := max(0, min(m.removalScroll, max(0, len(m.removalPaths)-1)))
 	count := 0
-	for _, name := range m.legacyMods[start:] {
-		cost := lipgloss.Height(ansi.Wrap("• "+name, width, ""))
+	for i := start; i < len(m.removalPaths); i++ {
+		cost := lipgloss.Height(m.removalRow(i, width))
 		if count > 0 && cost > rows {
 			break
 		}
@@ -422,27 +447,25 @@ func (m Model) legacyPageSize() int {
 	return max(1, count)
 }
 
-func (m Model) renderLegacyMods(width int) string {
-	title := "接管手动安装的附属 Mod"
-	warning := "以下手动 Mod 将在受管替代包安装成功后删除，是否继续？"
-	if m.clearManaged {
-		title = "确认清空受管 Mod"
-		warning = "远端补丁未包含受管 Mod；继续将删除下列全部受管 Mod。"
+func (m Model) renderModRemoval(width int) string {
+	lines := m.removalIntro(width)
+	start := max(0, min(m.removalScroll, max(0, len(m.removalPaths)-1)))
+	end := min(start+m.removalPageSize(), len(m.removalPaths))
+	for i := start; i < end; i++ {
+		lines = append(lines, m.removalRow(i, width))
 	}
-	lines := []string{m.styles.SectionTitle.Render(title), m.styles.WarnText.Render(warning), "目标: " + truncateMiddle(m.confirmedDir.CleanedPath, width-12)}
-	page := m.legacyPageSize()
-	start := max(0, min(m.legacyScroll, max(0, len(m.legacyMods)-1)))
-	end := min(start+page, len(m.legacyMods))
-	for _, name := range m.legacyMods[start:end] {
-		lines = append(lines, "• "+name)
+	ignored := 0
+	for _, keep := range m.removalIgnore {
+		if keep {
+			ignored++
+		}
 	}
-	lines = append(lines, fmt.Sprintf("共 %d 个文件 · 显示 %d–%d · PgUp/PgDn 翻页", len(m.legacyMods), start+1, end))
-	if m.legacyContinue {
-		lines = append(lines, "  取消     ▸ 继续")
-	} else {
-		lines = append(lines, "▸ 取消       继续")
+	lines = append(lines, fmt.Sprintf("删除 %d · 忽略 %d · 显示 %d–%d / %d", len(m.removalPaths)-ignored, ignored, start+1, end, len(m.removalPaths)))
+	button := "  继续"
+	if m.removalCursor == len(m.removalPaths) {
+		button = "▸ 继续"
 	}
-	lines = append(lines, "←/→ 选择 · Enter 确认 · Y 继续 · N/Esc 取消")
+	lines = append(lines, button)
 	return m.styles.CardWarning.Width(width - 2).Render(strings.Join(lines, "\n"))
 }
 
@@ -590,8 +613,8 @@ func (m Model) renderFooter() string {
 		pairs = [][2]string{{"Enter/o", "下载"}, {"r", "重试"}, {"l", "日志"}, {"q", "退出"}}
 	case ScreenUpdateModal:
 		pairs = [][2]string{{"o", "下载"}, {"Enter/Esc", "继续使用"}}
-	case ScreenLegacyMods:
-		pairs = [][2]string{{"↑/↓", "滚动"}, {"←/→", "选择"}, {"Enter", "确认"}, {"Esc", "取消"}}
+	case ScreenModRemoval:
+		pairs = [][2]string{{"↑/↓", "选择项"}, {"←/→/空格", "删除/忽略"}, {"PgUp/PgDn", "翻页"}, {"End", "继续按钮"}, {"Enter", "确认"}, {"Esc", "取消"}}
 	default:
 		if m.busy {
 			pairs = [][2]string{{"Esc", "取消任务"}, {"l", "日志"}, {"Ctrl+C", "清理后退出"}}

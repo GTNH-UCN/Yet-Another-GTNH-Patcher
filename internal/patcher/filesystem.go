@@ -3,12 +3,10 @@ package patcher
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -71,7 +69,7 @@ func (r *instanceRoot) open(rel string) (*os.File, error) {
 	return r.root.Open(resolved)
 }
 
-func (r *instanceRoot) digest(rel string, git bool) (string, error) {
+func (r *instanceRoot) digest(ctx context.Context, rel string) (string, error) {
 	f, err := r.open(rel)
 	if err != nil {
 		return "", err
@@ -84,42 +82,11 @@ func (r *instanceRoot) digest(rel string, git bool) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("目标不是普通文件: %s", rel)
 	}
-	var h hash.Hash = sha256.New()
-	if git {
-		h = sha1.New()
-		_, _ = fmt.Fprintf(h, "blob %d\x00", info.Size())
-	}
-	if _, err = io.Copy(h, f); err != nil {
+	h := sha256.New()
+	if _, err := io.Copy(h, contextReader{ctx, f}); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func (r *instanceRoot) matches(rel, sha, gitSHA string) (bool, bool, error) {
-	info, err := r.stat(rel)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, false, nil
-	}
-	if err != nil {
-		return false, false, err
-	}
-	if !info.Mode().IsRegular() {
-		return false, true, fmt.Errorf("目标不是普通文件: %s", rel)
-	}
-	expected := sha
-	git := false
-	if expected == "" {
-		expected = gitSHA
-		git = true
-	}
-	if expected == "" {
-		return false, true, nil
-	}
-	actual, err := r.digest(rel, git)
-	if err != nil {
-		return false, true, err
-	}
-	return strings.EqualFold(actual, strings.TrimPrefix(strings.ToLower(expected), "sha256:")), true, nil
 }
 
 // checkWritableTarget 只检查将要变化的文件；未变化的只读文件仍可正常跳过。
@@ -166,7 +133,7 @@ func (r *instanceRoot) writeStream(ctx context.Context, rel string, source io.Re
 		}
 		existed = true
 		if incremental {
-			localSHA, err = r.digest(rel, false)
+			localSHA, err = r.digest(ctx, rel)
 			if err != nil {
 				return 0, err
 			}

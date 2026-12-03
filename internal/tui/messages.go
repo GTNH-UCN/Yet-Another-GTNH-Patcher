@@ -17,7 +17,7 @@ const (
 	ScreenUpdateModal               // 提示升级/版本详情模态页（可跳过）
 	ScreenForceUpdate               // 强制升级拦截页（不可跳过）
 	ScreenLogs                      // 完整活动日志，可滚动查看长错误
-	ScreenLegacyMods                // 手动安装附属 Mod 的接管确认页
+	ScreenModRemoval                // 清单外 Mod 文件的删除/忽略选择页
 )
 
 // appUpdateCheckMsg 返回软件自身在线 version.json 的检测结果。

@@ -32,6 +32,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.customProxyInput.Width = max(1, inner-3)
 		m.modRepoInput.Width = max(1, inner-3)
 		m.progressBar.Width = inner
+		if m.screen == ScreenModRemoval {
+			m.keepRemovalCursorVisible()
+		}
 		return m, nil
 	case spinner.TickMsg:
 		var cmd tea.Cmd
@@ -145,21 +148,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cancelRequested = false
 		if msg.prepared != nil {
 			m.prepared = msg.prepared
-			m.legacyTask = msg.taskKind
+			m.preparedTask = msg.taskKind
 			if msg.err != nil || canceled || m.quitRequested || m.forceRequired() {
 				if msg.err != nil {
 					m.appendLog("err", "准备补丁失败: "+msg.err.Error())
 				}
 				return m.discardPrepared()
 			}
-			m.legacyMods = append([]string(nil), msg.prepared.LegacyNames...)
-			m.clearManaged = len(msg.prepared.ClearManagedNames) > 0
-			if m.clearManaged {
-				m.legacyMods = append([]string(nil), msg.prepared.ClearManagedNames...)
-			}
-			if len(m.legacyMods) > 0 {
-				m.legacyContinue, m.legacyScroll = false, 0
-				m.screen, m.taskPhase = ScreenLegacyMods, "confirm"
+			m.removalPaths = append([]string(nil), msg.prepared.RemovalPaths...)
+			m.removalIgnore = make([]bool, len(m.removalPaths))
+			if len(m.removalPaths) > 0 {
+				m.removalCursor, m.removalScroll = len(m.removalPaths), 0
+				m.screen, m.taskPhase = ScreenModRemoval, "confirm"
 				return m, nil
 			}
 			return m.applyPrepared(nil, nil)
@@ -170,8 +170,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else if st := msg.transSt; st != nil && st.Added+st.Updated > 0 {
 				m.appendLog("warn", fmt.Sprintf("汉化已应用部分变更：新增 %d，更新 %d", st.Added, st.Updated))
 			}
-			if st := msg.modSt; st != nil && st.Added+st.Updated+st.Removed+st.LegacyRemoved > 0 {
-				m.appendLog("warn", fmt.Sprintf("Mod/Config 已应用部分变更：新增 %d，更新 %d，清理 %d，接管 %d", st.Added, st.Updated, st.Removed, st.LegacyRemoved))
+			if st := msg.modSt; st != nil && st.Added+st.Updated+st.Removed > 0 {
+				m.appendLog("warn", fmt.Sprintf("Mod/Config 已应用部分变更：新增 %d，更新 %d，清理 %d", st.Added, st.Updated, st.Removed))
 			}
 			// 取消和清理错误可能同时发生，保留完整错误供日志页查看。
 			m.appendLog("err", "任务未完成: "+msg.err.Error())
@@ -182,8 +182,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.appendLog("ok", fmt.Sprintf("汉化包更新完成：新增 %d，更新 %d，未变 %d，过滤 %d", st.Added, st.Updated, st.Unchanged, st.Skipped))
 			}
 			if st := msg.modSt; st != nil {
-				m.appendLog("ok", fmt.Sprintf("Mod/Config 同步完成：新增 %d，更新 %d，未变 %d，清理 %d，接管 %d", st.Added, st.Updated, st.Unchanged, st.Removed, st.LegacyRemoved))
+				m.appendLog("ok", fmt.Sprintf("Mod/Config 同步完成：新增 %d，更新 %d，未变 %d，清理 %d", st.Added, st.Updated, st.Unchanged, st.Removed))
 			}
+		}
+		if st := msg.modSt; st != nil && st.BackupPath != "" {
+			m.appendLog("info", "旧文件备份与手动恢复记录: "+st.BackupPath)
 		}
 		if cmd := m.finishFlow(); cmd != nil {
 			return m, cmd
@@ -214,7 +217,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.cancelFlow(true)
 		}
 		// 过小窗口无法审阅名单，禁止隐藏界面中的确认和安装操作。
-		if m.screen == ScreenLegacyMods && m.windowTooSmall() {
+		if m.screen == ScreenModRemoval && m.windowTooSmall() {
 			if msg.String() == "esc" && (m.busy || m.prepared != nil) {
 				return m.cancelFlow(false)
 			}
@@ -228,8 +231,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateForceScreen(msg)
 		case ScreenUpdateModal:
 			return m.updateModalScreen(msg)
-		case ScreenLegacyMods:
-			return m.updateLegacyModsScreen(msg)
+		case ScreenModRemoval:
+			return m.updateModRemovalScreen(msg)
 		case ScreenGameDir:
 			return m.updateGameDirScreen(msg)
 		case ScreenSettings:
@@ -250,7 +253,7 @@ func (m Model) forceRequired() bool {
 
 func (m *Model) restoreScreen() {
 	m.screen = m.prevScreen
-	if m.screen == ScreenForceUpdate || m.screen == ScreenUpdateModal || m.screen == ScreenLegacyMods {
+	if m.screen == ScreenForceUpdate || m.screen == ScreenUpdateModal || m.screen == ScreenModRemoval {
 		m.screen = ScreenDashboard
 	}
 	if m.screen == ScreenDashboard && !m.confirmedDir.Valid {
@@ -259,9 +262,9 @@ func (m *Model) restoreScreen() {
 }
 
 func (m *Model) finishFlow() tea.Cmd {
-	m.legacyMods = nil
-	m.legacyTask = ""
-	m.clearManaged = false
+	m.removalPaths = nil
+	m.preparedTask = ""
+	m.removalIgnore = nil
 	m.taskPhase = "idle"
 	if m.quitRequested && m.pendingCleanup == 0 {
 		return tea.Quit
@@ -303,8 +306,9 @@ func (m Model) cancelFlow(quit bool) (tea.Model, tea.Cmd) {
 func (m Model) discardPrepared() (tea.Model, tea.Cmd) {
 	prepared := m.prepared
 	m.prepared = nil
-	m.legacyMods = nil
-	m.legacyTask = ""
+	m.removalPaths = nil
+	m.removalIgnore = nil
+	m.preparedTask = ""
 	m.screen = ScreenDashboard
 	m.appendLog("info", "已取消本次更新，正在清理暂存文件")
 	return m.launchTask("cleanup", "cancel", "清理暂存文件", func(context.Context, func(patcher.StageProgress)) (taskDoneMsg, error) {
@@ -348,43 +352,68 @@ func (m Model) updateModalScreen(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) updateLegacyModsScreen(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m Model) updateModRemovalScreen(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	count := len(m.removalPaths)
 	switch msg.String() {
-	case "up":
-		m.legacyScroll--
-	case "down":
-		m.legacyScroll++
+	case "up", "shift+tab":
+		m.removalCursor = (m.removalCursor + count) % (count + 1)
+	case "down", "tab":
+		m.removalCursor = (m.removalCursor + 1) % (count + 1)
 	case "pgup":
-		m.legacyScroll -= m.legacyPageSize()
+		m.removalCursor = max(0, m.removalCursor-m.removalPageSize())
 	case "pgdown":
-		m.legacyScroll += m.legacyPageSize()
+		m.removalCursor = min(count, m.removalCursor+m.removalPageSize())
 	case "home":
-		m.legacyScroll = 0
+		m.removalCursor = 0
 	case "end":
-		m.legacyScroll = len(m.legacyMods)
-	case "left", "right", "tab", "shift+tab":
-		m.legacyContinue = !m.legacyContinue
-	case "y", "Y":
-		m.legacyContinue = true
-		return m.finishLegacyConfirmation()
-	case "n", "N", "esc":
-		m.legacyContinue = false
-		return m.finishLegacyConfirmation()
+		m.removalCursor = count
+	case "left":
+		if m.removalCursor < count {
+			m.removalIgnore[m.removalCursor] = false
+		}
+	case "right":
+		if m.removalCursor < count {
+			m.removalIgnore[m.removalCursor] = true
+		}
+	case " ":
+		if m.removalCursor < count {
+			m.removalIgnore[m.removalCursor] = !m.removalIgnore[m.removalCursor]
+		}
+	case "esc":
+		return m.discardPrepared()
 	case "enter":
-		return m.finishLegacyConfirmation()
+		if m.removalCursor == count {
+			return m.finishRemovalConfirmation()
+		}
+		m.removalIgnore[m.removalCursor] = !m.removalIgnore[m.removalCursor]
 	}
-	m.legacyScroll = max(0, min(m.legacyScroll, max(0, len(m.legacyMods)-1)))
+	m.keepRemovalCursorVisible()
 	return m, nil
 }
-func (m Model) finishLegacyConfirmation() (tea.Model, tea.Cmd) {
-	if !m.legacyContinue {
-		return m.discardPrepared()
+
+// 长路径按显示宽度换行，滚动范围随当前可见文件的实际行高调整。
+func (m *Model) keepRemovalCursorVisible() {
+	if m.removalCursor >= len(m.removalPaths) {
+		return
 	}
-	names := append([]string(nil), m.legacyMods...)
-	if m.clearManaged {
-		return m.applyPrepared(nil, names)
+	if m.removalCursor < m.removalScroll {
+		m.removalScroll = m.removalCursor
 	}
-	return m.applyPrepared(names, nil)
+	for m.removalScroll < m.removalCursor && m.removalCursor >= m.removalScroll+m.removalPageSize() {
+		m.removalScroll++
+	}
+}
+
+func (m Model) finishRemovalConfirmation() (tea.Model, tea.Cmd) {
+	var deletePaths, ignorePaths []string
+	for i, path := range m.removalPaths {
+		if m.removalIgnore[i] {
+			ignorePaths = append(ignorePaths, path)
+		} else {
+			deletePaths = append(deletePaths, path)
+		}
+	}
+	return m.applyPrepared(deletePaths, ignorePaths)
 }
 
 func (m Model) updateGameDirScreen(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -804,16 +833,16 @@ func (m Model) preparePatch(kind string) (tea.Model, tea.Cmd) {
 		if !check.Ready {
 			return taskDoneMsg{}, errors.New(check.StatusNote)
 		}
-		prepared, err := patcher.PrepareModPatch(ctx, pState, cfg.DownloadThreads, check, gameDir, cfg.ExcludeRootDocs, report)
+		prepared, err := patcher.PrepareModPatch(ctx, pState, cfg.DownloadThreads, check, gameDir)
 		return taskDoneMsg{prepared: prepared}, err
 	})
 }
-func (m Model) applyPrepared(approvedLegacy, approvedClear []string) (tea.Model, tea.Cmd) {
-	prepared, kind, cfg, pState := m.prepared, m.legacyTask, m.cfg, m.proxyState
+func (m Model) applyPrepared(deletePaths, ignorePaths []string) (tea.Model, tea.Cmd) {
+	prepared, kind, cfg, pState := m.prepared, m.preparedTask, m.cfg, m.proxyState
 	m.prepared = nil
-	m.legacyMods = nil
-	m.legacyTask = ""
-	m.clearManaged = false
+	m.removalPaths = nil
+	m.preparedTask = ""
+	m.removalIgnore = nil
 	m.screen = ScreenDashboard
 	title := "应用 Mod/Config 补丁"
 	if kind == "all" {
@@ -831,8 +860,12 @@ func (m Model) applyPrepared(approvedLegacy, approvedClear []string) (tea.Model,
 			if tErr != nil {
 				return res, tErr
 			}
+			// 汉化可能更新同一配置文件；只刷新安装目标，不改变已确认的清理范围。
+			if err = patcher.RefreshPreparedAfterTranslation(ctx, prepared); err != nil {
+				return res, err
+			}
 		}
-		st, pErr := patcher.ApplyPreparedModPatch(ctx, prepared, approvedLegacy, approvedClear, report)
+		st, pErr := patcher.ApplyPreparedModPatch(ctx, prepared, deletePaths, ignorePaths, report)
 		res.modSt = &st
 		return res, pErr
 	})

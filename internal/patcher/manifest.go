@@ -4,46 +4,57 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"net/url"
 	"path"
 	"strings"
 )
 
-// validateReleaseManifest 在任何下载或清理前校验 Release 的完整文件清单。
-// 三种补丁模式共用六个目录范围；路径在 Windows 上也必须唯一，避免写入同一目标。
-func validateReleaseManifest(manifest *PatchManifest) error {
-	if strings.TrimSpace(manifest.Version) == "" {
-		return fmt.Errorf("补丁清单缺少版本号")
+// validateManifest 在下载及清理前验证完整 v2 快照，至少包含一个 Mod 文件。
+func validateManifest(manifest *PatchManifest) error {
+	if manifest.SchemaVersion != 2 {
+		return fmt.Errorf("不支持的补丁清单版本: %d", manifest.SchemaVersion)
 	}
 	if len(manifest.Files) == 0 {
 		return fmt.Errorf("补丁清单不包含任何文件，拒绝同步和清理")
 	}
-	if err := validatePatchPaths(manifest.Files); err != nil {
-		return err
-	}
+	entries := make([]archiveEntry, 0, len(manifest.Files)+len(manifest.Directories))
+	mods := 0
 	for _, file := range manifest.Files {
-		rel := file.Path
-		if !isHexDigest(file.SHA256, 32) {
-			return fmt.Errorf("补丁文件缺少有效的 SHA-256: %s", rel)
+		if err := validatePortablePath(file.Path); err != nil {
+			return err
 		}
-		if file.GitSHA != "" && !isHexDigest(file.GitSHA, 20) {
-			return fmt.Errorf("补丁文件的 Git Blob SHA-1 无效: %s", rel)
+		if !isPatchPayload(file.Path, false) {
+			return fmt.Errorf("补丁文件不在允许范围: %s", file.Path)
+		}
+		if strings.HasPrefix(file.Path, "mods/") {
+			mods++
+		}
+		if !isHexDigest(file.SHA256, 32) {
+			return fmt.Errorf("补丁文件缺少有效 SHA-256: %s", file.Path)
 		}
 		if file.Size < 0 {
-			return fmt.Errorf("补丁文件大小不能为负数: %s", rel)
+			return fmt.Errorf("补丁文件大小不能为负: %s", file.Path)
 		}
 		if file.Size == 0 {
-			emptyDigest := sha256.Sum256(nil)
-			if !strings.EqualFold(file.SHA256, hex.EncodeToString(emptyDigest[:])) {
-				return fmt.Errorf("补丁文件的零大小与 SHA-256 不一致: %s", rel)
+			empty := sha256.Sum256(nil)
+			if !strings.EqualFold(file.SHA256, hex.EncodeToString(empty[:])) {
+				return fmt.Errorf("零大小与 SHA-256 不一致: %s", file.Path)
 			}
 		}
-		u, err := url.Parse(file.URL)
-		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Fragment != "" {
-			return fmt.Errorf("补丁文件缺少有效的 HTTP(S) 下载地址: %s", rel)
-		}
+		entries = append(entries, archiveEntry{relPath: file.Path})
 	}
-	return nil
+	if mods == 0 {
+		return fmt.Errorf("完整清单没有 Mod 文件，拒绝清空 mods")
+	}
+	for _, dir := range manifest.Directories {
+		if err := validatePortablePath(dir); err != nil {
+			return err
+		}
+		if !isPatchPayload(dir, true) {
+			return fmt.Errorf("补丁目录不在允许范围: %s", dir)
+		}
+		entries = append(entries, archiveEntry{relPath: dir, isDir: true})
+	}
+	return validateArchivePaths(entries)
 }
 
 // Windows 会把保留名称、尾随空格和句点解释为特殊路径，所有平台统一拒绝。
@@ -75,7 +86,7 @@ func isHexDigest(value string, bytes int) bool {
 	return err == nil
 }
 
-// patchRoots 是三种 Mod 补丁分发模式共同的业务写入范围；汉化不使用此限制。
+// patchRoots 是完整清单的业务写入范围；汉化不使用此限制。
 var patchRoots = map[string]struct{}{"mods": {}, "config": {}, "scripts": {}, "resources": {}, "resourcepacks": {}, "shaderpacks": {}}
 
 func validatePortablePath(rel string) error {
@@ -101,31 +112,10 @@ func isPatchPayload(rel string, isDir bool) bool {
 	if len(parts) == 1 {
 		return isDir
 	}
-	if parts[0] == "mods" {
-		if isDir {
-			return false
-		}
-		_, ok := extractManagedModName(rel)
-		return ok
+	if strings.EqualFold(rel, IgnorePath) || strings.HasPrefix(strings.ToLower(rel), strings.ToLower(IgnorePath)+"/") {
+		return false
 	}
 	return true
-}
-
-func validatePatchPaths(files []PatchManifestFile) error {
-	if len(files) == 0 {
-		return fmt.Errorf("补丁不包含任何文件，拒绝同步")
-	}
-	entries := make([]archiveEntry, 0, len(files))
-	for _, file := range files {
-		if err := validatePortablePath(file.Path); err != nil {
-			return err
-		}
-		if !isPatchPayload(file.Path, false) {
-			return fmt.Errorf("补丁文件不在允许范围或不符合受管命名: %s", file.Path)
-		}
-		entries = append(entries, archiveEntry{relPath: file.Path})
-	}
-	return validateArchivePaths(entries)
 }
 
 func validateArchivePaths(entries []archiveEntry) error {

@@ -12,14 +12,10 @@ import (
 const (
 	// StateFileName 是实例内的版本记录文件，与用户偏好配置分开存放。
 	StateFileName = ".yagp-state.json"
-	// ManagedSuffix 是受管 jar 的固定结尾，__yagp__ 位于原 .jar 扩展名前。
-	ManagedSuffix = "__yagp__.jar"
-	// legacyManagedPrefix 仅用于清理历史受管文件，新的远端文件必须采用后缀规则。
-	legacyManagedPrefix = "__yagp__"
 )
 
 // InstanceState 保存在具体 .minecraft（或隔离实例）目录下，记录该整合包已应用的补丁版本快照。
-// 它不是文件备份或实例锁；Release 同步仍须核对本地文件内容，不能只信任版本记录。
+// 它不是文件备份或实例锁；完整清单同步仍须核对本地文件内容，不能只信任版本记录。
 type InstanceState struct {
 	TranslationTag       string    `json:"translation_tag,omitempty"`
 	TranslationAsset     string    `json:"translation_asset,omitempty"`
@@ -43,6 +39,9 @@ func LoadState(gameDir string) (InstanceState, error) {
 		return st, err
 	}
 	defer root.root.Close()
+	if err = checkStateTarget(root); err != nil {
+		return st, err
+	}
 	resolved, err := root.resolve(StateFileName)
 	if err != nil {
 		return st, err
@@ -74,6 +73,27 @@ func SaveState(gameDir string, st InstanceState) error {
 		return err
 	}
 	defer root.root.Close()
+	if err = checkStateTarget(root); err != nil {
+		return err
+	}
 	_, err = root.writeStream(context.Background(), StateFileName, bytes.NewReader(data), true)
 	return err
+}
+
+// 状态文件独占自己的目录项，不能通过链接覆盖游戏内容或备份。
+func checkStateTarget(root *instanceRoot) error {
+	info, err := root.root.Lstat(StateFileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("实例状态文件不能是符号链接")
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("实例状态文件必须是普通文件")
+	}
+	return nil
 }

@@ -14,7 +14,7 @@ import (
 
 // 编译期可通过 -ldflags "-X github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/version.Version=..." 注入。
 var (
-	Version   = "1.0.0"
+	Version   = "2.0.0"
 	Commit    = "dev"
 	BuildTime = "local"
 )

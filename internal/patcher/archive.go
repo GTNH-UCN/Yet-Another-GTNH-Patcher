@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -27,13 +26,13 @@ type ExtractOptions struct {
 
 // SyncStats 统计一次解压或增量同步的文件变更明细。
 type SyncStats struct {
-	Added         int
-	Updated       int
-	Unchanged     int
-	Removed       int
-	LegacyRemoved int // 经本次确认后删除的手动安装附属 Mod 数量
-	Skipped       int
-	ModFiles      []string // 远端声明或包内携带的全部 mods/*__yagp__.jar 文件名（仅文件名）
+	Added      int
+	Updated    int
+	Unchanged  int
+	Removed    int
+	BackupPath string // 本次持久备份目录的绝对路径；失败时也可用于人工恢复
+	Skipped    int
+	ModFiles   []string // 完整快照或归档内的 mods 相对文件路径
 }
 
 var excludedRootDocNames = map[string]struct{}{
@@ -71,7 +70,7 @@ func ExtractArchive(ctx context.Context, archivePath, destDir string, opts Extra
 		return SyncStats{}, err
 	}
 	defer closer.Close()
-	entries, err = prepareArchiveEntries(entries, opts, false)
+	entries, err = prepareArchiveEntries(entries, opts)
 	if err != nil {
 		return SyncStats{}, err
 	}
@@ -140,7 +139,7 @@ func readArchiveEntries(archivePath string) ([]archiveEntry, io.Closer, error) {
 	return entries, closer, nil
 }
 
-func prepareArchiveEntries(entries []archiveEntry, opts ExtractOptions, modPatch bool) ([]archiveEntry, error) {
+func prepareArchiveEntries(entries []archiveEntry, opts ExtractOptions) ([]archiveEntry, error) {
 	prefix := detectSingleWrapperPrefix(entries)
 	var prepared []archiveEntry
 	for _, e := range entries {
@@ -151,22 +150,11 @@ func prepareArchiveEntries(entries []archiveEntry, opts ExtractOptions, modPatch
 		if err := validatePortablePath(e.relPath); err != nil {
 			return nil, err
 		}
-		e.skipped = (modPatch && !isPatchPayload(e.relPath, e.isDir)) || (opts.ExcludeRootDocs && !e.isDir && isExcludedRootDoc(e.relPath))
+		e.skipped = opts.ExcludeRootDocs && !e.isDir && isExcludedRootDoc(e.relPath)
 		prepared = append(prepared, e)
 	}
 	if err := validateArchivePaths(prepared); err != nil {
 		return nil, err
-	}
-	if modPatch {
-		files := 0
-		for _, e := range prepared {
-			if !e.isDir && !e.skipped {
-				files++
-			}
-		}
-		if files == 0 {
-			return nil, errors.New("补丁归档不包含可同步文件")
-		}
 	}
 	return prepared, nil
 }
@@ -216,7 +204,7 @@ func preflightArchiveTargets(ctx context.Context, root *instanceRoot, entries []
 			return fmt.Errorf("目标文件为只读，请先自行调整权限: %s", e.relPath)
 		}
 		// 只读且内容未变无需覆写；只对这一分支读取归档内容。
-		local, err := root.digest(e.relPath, false)
+		local, err := root.digest(ctx, e.relPath)
 		if err != nil {
 			return err
 		}
@@ -271,7 +259,7 @@ func applyPreparedArchiveEntries(ctx context.Context, root *instanceRoot, entrie
 		if e.skipped || (opts.ExcludeRootDocs && isExcludedRootDoc(rel)) {
 			stats.Skipped++
 		} else {
-			if name, ok := extractManagedModName(rel); ok {
+			if name, ok := modRelativePath(rel); ok {
 				stats.ModFiles = append(stats.ModFiles, name)
 			}
 			reader, err := e.open()
@@ -319,26 +307,6 @@ func FileSHA256(filePath string) (string, error) {
 	defer f.Close()
 
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// FileGitBlobSHA1 计算本地文件对应的 Git Blob SHA-1（"blob <size>\x00<content>"），供 Git Tree 模式零流量比对。
-func FileGitBlobSHA1(filePath string) (string, error) {
-	st, err := os.Stat(filePath)
-	if err != nil {
-		return "", err
-	}
-	f, err := os.Open(filePath)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-
-	h := sha1.New()
-	_, _ = fmt.Fprintf(h, "blob %d\x00", st.Size())
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
 	}
@@ -431,22 +399,9 @@ func isExcludedRootDoc(rel string) bool {
 	return blocked
 }
 
-func extractManagedModName(rel string) (string, bool) {
-	parts := strings.Split(rel, "/")
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "mods") {
-		return "", false
-	}
-	name := parts[1]
-	if len(name) > len(ManagedSuffix) && strings.HasSuffix(name, ManagedSuffix) && !strings.ContainsAny(name, `/\`) {
-		return name, true
+func modRelativePath(rel string) (string, bool) {
+	if strings.HasPrefix(rel, "mods/") && rel != IgnorePath {
+		return strings.TrimPrefix(rel, "mods/"), true
 	}
 	return "", false
-}
-
-// isLegacyManagedModName 仅识别旧版前缀 jar，用于同步成功后淘汰旧命名。
-func isLegacyManagedModName(name string) bool {
-	return strings.HasPrefix(name, legacyManagedPrefix) &&
-		strings.HasSuffix(name, ".jar") &&
-		len(name) > len(legacyManagedPrefix)+len(".jar") &&
-		!strings.ContainsAny(name, `/\`)
 }
