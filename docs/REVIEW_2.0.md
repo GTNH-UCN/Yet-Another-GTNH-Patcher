@@ -9,7 +9,7 @@
 | YAGP | `/home/deckadmin/dev/gtnh-sync` | `1228dbeeaeb205b62071505aaa4d87efe7523ab2` → `9365e2348572c311816440ae6cf42f90833a01fb`；签名标签 `v2.0.0` 指向后者 |
 | Patch | `/home/deckadmin/dev/gtnh2026-patch` | `ac6ff65cbe6d3936950d35f995e0326ca1d9f751` → `1c07007e9d23b393b4a192a0f1a0ee14618e06fc`，包括完整包迁移与后续 Mod 调整 |
 
-最初工作区另有未提交文档，评审后的本地提交包含源码、测试与文档修补，后续评审须同时查看新增提交以及 `git diff` 和未跟踪的本文件。开始前重新核对状态与 HEAD；若已出现后续提交，记录新的评审范围，不假定上述区间覆盖后来变化。
+最初工作区另有未提交文档，评审后的本地提交包含源码、测试与文档修补，后续评审须同时查看新增提交以及 `git diff` 和未跟踪文件；本文件已纳入首次修补提交。开始前重新核对状态与 HEAD；若已出现后续提交，记录新的评审范围，不假定上述区间覆盖后来变化。
 
 ```bash
 git -C /home/deckadmin/dev/gtnh-sync status --short --branch
@@ -124,3 +124,17 @@ v2.0.0 的 [Release 工作流](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patc
 - 本机无 gcc/clang，未跑本轮 race；旧基线 CI 成功不能代表本轮竞态验证。新增 Windows Junction、忽略大小写和父路径用例尚未在 Windows 原生执行；Linux 大小写不敏感卷尚未实测；Windows 8.3 短路径也未实测。
 - 公开九附件的字节校验已完成；四平台公开二进制运行、新版 299 项整包空实例网络同步和 Minecraft Mod 兼容性仍未验收，旧的 300 项临时实例证据不能替代这些项目。
 - 新发布工作流仅做本地语法与门禁测试，未触发 GitHub Actions、上传、公开、打标签、推送或升级策略修改。上述未验证项保持显式记录，不能把本轮修补解释为发布放行。
+
+
+## 提交后的复审循环
+
+原始需求保持：专用客户端按固定 main 完整清单同步原包及附属 Mod，校验大小与 SHA-256，还原子目录及空目录；清单外 Mod 逐项默认删除、允许忽略并保存在本地，默认焦点继续。现有 TUI 卡片、配色及页面结构保留。发布、强制升级与覆盖既有标签不属于此次授权。
+
+### 第 1 轮：发现并修复 2 项（不计入连续无问题轮次）
+
+基线为客户端 `d2da30a`、Patch `aa716ee`。两路只读复审分别检查文件安全，以及网络、交互、CLI、发布与生成器；主代理交叉复核调用链与原始需求。
+
+- `prepared.go:checkDependencies` 将所有历史忽略路径加入依赖检查：当 `optional/old.jar` 已不存在、`mods/optional` 变为普通额外文件时，ENOTDIR 误阻止已确认删除。修补先做只读存在性检查，仅跳过 ENOENT/ENOTDIR，其他错误仍向上传递；真实存在路径继续接受边界与别名检查。长期用例 `TestStaleIgnoreDoesNotBlockConfirmedRemoval` 覆盖父目录变文件和父目录不存在两种情况，并核验备份和忽略列表未丢失。
+- `ApplyPreparedModPatch` 的空目录循环未响应取消。临时复现中首目录建立后取消，仍创建了全部 2000 项；修补在每次目录操作前检查上下文，长期用例 `TestCancellationStopsRemainingEmptyDirectories` 使用确定性取消验证后续目录与成功状态均未创建。
+
+交互/分发线未发现新代码问题，独立复跑定向 Go 测试、发布保护 5 项、Patch 13 项及 299 项清单通过。同步修正交接文件已跟踪的表述；无界面、资源、清单、版本策略或发布行为调整。修补后重新运行全套 Go 测试、vet 及四目标构建；后续从此修补提交重新累计连续无问题轮次。

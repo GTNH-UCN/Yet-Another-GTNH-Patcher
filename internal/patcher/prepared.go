@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/netclient"
@@ -210,6 +211,15 @@ func (p *PreparedModPatch) checkDependencies(deleted []string) error {
 		keep[file.Path] = true
 	}
 	for _, name := range p.ignored {
+		// 过时忽略记录不形成依赖；父目录被普通文件替代时，原文件也已不存在。
+		// 这里只探测存在性，仍由下面的依赖检查约束实例边界和大小写别名。
+		_, err := os.Stat(filepath.Join(p.root.path, "mods", filepath.FromSlash(name)))
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("检查忽略文件 %s 失败: %w", name, err)
+		}
 		keep["mods/"+name] = true
 	}
 	deletedSet := map[string]bool{}
@@ -407,6 +417,9 @@ func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, deleted, ig
 		p.removalPaths = slices.Clone(deleted)
 	}
 	for _, dir := range p.check.manifest.Directories {
+		if err = ctx.Err(); err != nil {
+			return stats, err
+		}
 		resolved, e := payloadTarget(p.root, dir)
 		if e != nil {
 			return stats, e

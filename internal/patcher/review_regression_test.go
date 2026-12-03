@@ -311,3 +311,59 @@ func TestCaseAliasDependencyUsesActualDirectoryEntry(t *testing.T) {
 	}
 	assertBody(t, dir, "mods/Foo.jar", "keep")
 }
+
+func TestStaleIgnoreDoesNotBlockConfirmedRemoval(t *testing.T) {
+	for _, extra := range []string{"optional", "extra.jar"} {
+		t.Run(extra, func(t *testing.T) {
+			dir := t.TempDir()
+			writePatchTestFile(t, dir, "mods/keep.jar", "keep")
+			writePatchTestFile(t, dir, "mods/"+extra, "extra")
+			writePatchTestFile(t, dir, IgnorePath, "optional/old.jar\n")
+			p := v2Prepare(t, dir, v2Check(map[string]string{"mods/keep.jar": "keep"}, ""))
+			stats, err := ApplyPreparedModPatch(context.Background(), p, []string{extra}, nil, nil)
+			if err != nil || stats.Removed != 1 {
+				t.Fatalf("过时忽略项阻止已确认清理: %+v %v", stats, err)
+			}
+			assertBody(t, dir, "mods/keep.jar", "keep")
+			assertBody(t, stats.BackupPath, "files/mods/"+extra, "extra")
+			assertBody(t, dir, IgnorePath, "optional/old.jar\n")
+		})
+	}
+}
+
+func TestCancellationStopsRemainingEmptyDirectories(t *testing.T) {
+	dir := t.TempDir()
+	writePatchTestFile(t, dir, "mods/keep.jar", "keep")
+	check := v2Check(map[string]string{"mods/keep.jar": "keep"}, "")
+	check.manifest.Directories = []string{"mods/first", "mods/second"}
+	p := v2Prepare(t, dir, check)
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := cancelAfterDirectoryContext{Context: base, path: filepath.Join(dir, "mods/first"), cancel: cancel}
+	_, err := ApplyPreparedModPatch(ctx, p, nil, nil, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("未传播目录创建期间的取消: %v", err)
+	}
+	if _, err := os.Stat(ctx.path); err != nil {
+		t.Fatalf("测试未到达目录创建阶段: %v", err)
+	}
+	for _, rel := range []string{"mods/second", StateFileName} {
+		if _, err := os.Stat(filepath.Join(dir, rel)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("取消后仍创建 %s: %v", rel, err)
+		}
+	}
+}
+
+// 在首个目录建立后触发取消，避免回归测试依赖 goroutine 的调度时机。
+type cancelAfterDirectoryContext struct {
+	context.Context
+	path   string
+	cancel context.CancelFunc
+}
+
+func (c cancelAfterDirectoryContext) Err() error {
+	if _, err := os.Stat(c.path); err == nil {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
