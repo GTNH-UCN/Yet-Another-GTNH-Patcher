@@ -306,7 +306,11 @@ func TestCaseAliasDependencyUsesActualDirectoryEntry(t *testing.T) {
 		t.Fatalf("未识别同一目录项: %v %v", same, err)
 	}
 	// 直接检查两种路径拼写，覆盖 Linux 不敏感卷上的候选/目标冲突。
-	if err := root.checkRemovalDependency("mods/foo.jar", map[string]string{"mods/Foo.jar": "Foo.jar"}); err == nil {
+	removals, err := root.removalEntries([]string{"Foo.jar"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.checkRemovalDependency("mods/foo.jar", removals); err == nil {
 		t.Fatal("清理允许删除保留目标的大小写别名")
 	}
 	assertBody(t, dir, "mods/Foo.jar", "keep")
