@@ -145,7 +145,7 @@ func Validate(rawPath string) Result {
 	}
 
 	// 外层目录只提供定位建议；只有准备把当前目录作为目标时才检查其链接边界。
-	root, err := filepath.EvalSymlinks(clean)
+	root, err := ResolveExistingPath(clean)
 	if err != nil {
 		return Result{CleanedPath: clean, Kind: KindInvalid, Summary: fmt.Sprintf("无法解析实例目录: %v", err)}
 	}

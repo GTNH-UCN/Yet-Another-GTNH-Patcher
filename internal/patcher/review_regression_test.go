@@ -59,6 +59,18 @@ func TestLinkParentDotDotCannotBreakRetainedFile(t *testing.T) {
 	}
 	createInstanceLink(t, dir, "hop", "mods/sub/nested")
 	createInstanceLink(t, dir, "mods/keep.jar", "../hop/../old.jar")
+	if runtime.GOOS == "windows" {
+		// Win32 不按 POSIX 顺序解析这个链接，实际打开时是断链，应在准备阶段拒绝。
+		p, err := PrepareModPatch(context.Background(), migrationDirectProxy(), 1, v2Check(map[string]string{"mods/keep.jar": "old"}, ""), dir)
+		if p != nil {
+			defer p.Close()
+		}
+		if err == nil {
+			t.Fatal("Windows 断链未在预检阶段拒绝")
+		}
+		assertBody(t, dir, "mods/sub/old.jar", "old")
+		return
+	}
 	p := v2Prepare(t, dir, v2Check(map[string]string{"mods/keep.jar": "old"}, ""))
 	stats, err := ApplyPreparedModPatch(context.Background(), p, p.RemovalPaths, nil, nil)
 	if err == nil || stats.Removed != 0 || stats.BackupPath != "" {
@@ -69,7 +81,11 @@ func TestLinkParentDotDotCannotBreakRetainedFile(t *testing.T) {
 }
 
 func TestDeletionOrderingPreservesPhysicalParentSemantics(t *testing.T) {
-	for _, kind := range []string{"dotdot", "outside-alias"} {
+	kinds := []string{"outside-alias"}
+	if runtime.GOOS != "windows" {
+		kinds = append(kinds, "dotdot") // Windows 对该路径的断链拒绝由上一个用例验证。
+	}
+	for _, kind := range kinds {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
 			writePatchTestFile(t, dir, "mods/keep.jar", "keep")

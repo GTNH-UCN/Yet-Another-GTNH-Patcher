@@ -37,7 +37,7 @@ func ResolveTarget(rootPath, rel string, followFinal bool) (string, error) {
 		suffix = append(suffix, filepath.Base(target))
 		target = parent
 	}
-	resolved, err := filepath.EvalSymlinks(target)
+	resolved, err := ResolveExistingPath(target)
 	if err != nil {
 		return "", fmt.Errorf("解析目标链接 %s 失败: %w", rel, err)
 	}

@@ -28,7 +28,7 @@ func openInstanceRoot(gameDir string) (*instanceRoot, error) {
 	if err != nil {
 		return nil, err
 	}
-	canonical, err := filepath.EvalSymlinks(absolute)
+	canonical, err := gamedir.ResolveExistingPath(absolute)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +306,7 @@ func (r *instanceRoot) linkTargetEntry(entry, target string) (string, error) {
 		target = filepath.Join(r.path, filepath.Dir(entry)) + string(filepath.Separator) + target
 	}
 	parent, name := filepath.Split(target)
-	parent, err := filepath.EvalSymlinks(parent)
+	parent, err := gamedir.ResolveExistingPath(parent)
 	if err != nil {
 		return "", err
 	}
