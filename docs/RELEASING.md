@@ -19,10 +19,10 @@ Go 版本以 `go.mod` 为准。普通构建不需要 CGO；`-race` 需要支持�
 gofmt -l .
 go vet ./...
 go test -race ./...
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o bin/yagp-windows-amd64.exe ./cmd/yagp
-CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -o bin/yagp-windows-arm64.exe ./cmd/yagp
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/yagp-linux-amd64 ./cmd/yagp
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/yagp-linux-arm64 ./cmd/yagp
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o bin/yagp-v2.0.1-windows-amd64.exe ./cmd/yagp
+CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -o bin/yagp-v2.0.1-windows-arm64.exe ./cmd/yagp
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/yagp-v2.0.1-linux-amd64 ./cmd/yagp
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/yagp-v2.0.1-linux-arm64 ./cmd/yagp
 git diff --check
 ```
 
@@ -32,15 +32,15 @@ git diff --check
 
 ## 标签发布
 
-下列命令仅用于已经审阅并获准发布、尚未存在该标签的版本。示例展示 2.0.0 的发布形式；该标签已经存在，不得原样重跑或移动它。签名配置沿用维护者身份。
+下列命令仅用于已经审阅并获准发布、尚未存在该标签的版本。示例展示 2.0.1 的发布形式；执行前核实标签尚不存在，不得覆盖或移动已公开标签。签名配置沿用维护者身份。
 
 ```bash
 git push origin main
-git tag -s v2.0.0 -m "YAGP v2.0.0"
-git push origin refs/tags/v2.0.0
+git tag -s v2.0.1 -m "YAGP v2.0.1"
+git push origin refs/tags/v2.0.1
 ```
 
-`v*` 标签触发 `Release` 工作流：解析标签为固定提交 SHA → 检查是否已公开 → 在同一 SHA 上运行 Windows 测试、Linux 静态及竞态检查 → 提取版本 Changelog → 构建四平台文件及 `SHA256SUMS.txt` → 再检查公开状态 → 上传全部附件至 draft → 成功后公开 Release。同一标签的工作流串行执行；任一步失败应先调查日志，不移动标签或覆盖已公开产物。
+`v*` 标签触发 `Release` 工作流：解析标签为固定提交 SHA → 检查是否已公开 → 在同一 SHA 上运行 Windows 测试、Linux 静态及竞态检查 → 提取版本 Changelog → 构建四平台文件及 `yagp-<标签>-SHA256SUMS.txt` → 再检查公开状态 → 上传全部附件至 draft → 成功后公开 Release。同一标签的工作流串行执行；任一步失败应先调查日志，不移动标签或覆盖已公开产物。
 
 仅推送 `main` 会触发 CI，不发布客户端。手动工作流必须填写已经存在且尚未公开发布的标签；构建与 Windows 测试均使用解析出的标签 SHA，不使用手动选择的分支 HEAD。公开状态检查只允许 404（尚不存在）或有效 draft，其他网络/API 错误均停止发布。未完成的 draft 可重试；已经公开的 Release 禁止重发。
 
@@ -51,7 +51,8 @@ Release 已公开后若策略更新失败，保留产物，通过单独审阅的
 ## 发布验收
 
 - 标签指向预期提交，Release 的版本号与 Changelog 一致，工作流成功，发布为正式版本。
-- 共九个附件：Windows/Linux × amd64/arm64 的四个可执行文件、四个压缩包，以及 `SHA256SUMS.txt`。GitHub 自动提供的 Source code 下载不计入附件。
+- 所有附件名称必须包含完整版本标签，压缩包内的可执行文件与独立附件同名，例如 `yagp-v2.0.1-windows-amd64.exe`。校验清单为 `yagp-v2.0.1-SHA256SUMS.txt`，只列出本次八个产物。
+- 共九个附件：Windows/Linux × amd64/arm64 的四个可执行文件、四个压缩包，以及 `yagp-<标签>-SHA256SUMS.txt`。GitHub 自动提供的 Source code 下载不计入附件。
 - 从 Release 下载对应可执行文件和校验清单，核对 SHA-256。Linux 可使用 `sha256sum`，PowerShell 可使用 `Get-FileHash -Algorithm SHA256`。
 - 在匹配的系统上运行 `--version`，核对版本号、目标提交及构建时间；交叉构建不代替 Windows 或 ARM64 实机体验验证。
 - 查询公开 `version.json`，核对三档策略和下载页面；旧版升级提示应指向可下载的新 Release。
@@ -66,7 +67,7 @@ CI 与 Release 均运行 Windows 原生测试，覆盖链接、只读文件与�
 
 Patch 的清单生成、空目录声明和验证命令以独立仓库 README 为准。只发布 main 的清单与资源，不再上传逐文件 Release 附件。
 
-## 当前发布状态
+## 2.0.0 发布交接快照
 
 以下为 2026-12-03 的交接快照，后续以远端 Release、工作流及 `version.json` 为准：
 
@@ -76,3 +77,10 @@ Patch 的清单生成、空目录声明和验证命令以独立仓库 README 为
 - Patch 最新提交及 Mod 调整见[Patch 仓库说明](https://github.com/GTNH-UCN/GTNH2026-Patch)。旧 Patch Release `build-3-1` 保持原样，旧客户端不会同步新版 main 清单。
 
 评审后的修补目前仅在本地，尚未推送、发布或提高升级门槛，不能视为已包含在 v2.0.0 中。后续修补需要新的版本和标签，不覆盖现有公开版本。恢复发布及升级策略操作前须另行确认授权；复核结论、修补证据与剩余验证见 [2.0 评审交接](REVIEW_2.0.md)。
+
+
+## 2.0.1 发布安排（2026-12-03）
+
+用户已运行本地预览包并确认跑通，授权发布 v2.0.1 及强制升级；随后追加附件统一带版本号、按 1.0 → 2.0.1 编写更新日志、移除旧 Mod 管理兼容残留。先完成这些改动及连续两轮无新增问题的复审，再推送源码和新的签名标签。工作流的 Windows 原生测试、Linux race 和四目标构建通过后发布；下载核验全部九个附件及压缩包内容，再单独提交并推送 `version.json`，将 latest、prompt、force 都设为 `2.0.1`，下载页指向该 Release。
+
+本次只改变本地客户端的 Mod 管理记录和发布产物命名，不删除玩家配置或旧远端 Release；`version.json` 在产物验收完成前保持原值。

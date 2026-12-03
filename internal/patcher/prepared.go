@@ -285,9 +285,6 @@ func (p *PreparedModPatch) stage(ctx context.Context, temp string, progress func
 	var stats SyncStats
 	var pending []stagedFile
 	for _, file := range p.check.manifest.Files {
-		if name, ok := modRelativePath(file.Path); ok {
-			stats.ModFiles = append(stats.ModFiles, name)
-		}
 		id := p.targets[file.Path]
 		if id.info != nil && strings.EqualFold(id.digest, file.SHA256) && id.size == file.Size {
 			stats.Unchanged++
@@ -524,7 +521,6 @@ func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, deleted, ig
 	state.ModPatchRepo = p.check.Repo
 	state.ModPatchVersion = p.check.RemoteVersion
 	state.ModPatchUpdatedAt = time.Now()
-	state.ManagedMods = slices.Clone(stats.ModFiles)
 	if err = ctx.Err(); err != nil {
 		return stats, err
 	}

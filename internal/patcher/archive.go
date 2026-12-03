@@ -32,7 +32,6 @@ type SyncStats struct {
 	Removed    int
 	BackupPath string // 本次持久备份目录的绝对路径；失败时也可用于人工恢复
 	Skipped    int
-	ModFiles   []string // 完整快照或归档内的 mods 相对文件路径
 }
 
 var excludedRootDocNames = map[string]struct{}{
@@ -271,9 +270,6 @@ func applyPreparedArchiveEntries(ctx context.Context, root *instanceRoot, entrie
 		if e.skipped || (opts.ExcludeRootDocs && isExcludedRootDoc(rel)) {
 			stats.Skipped++
 		} else {
-			if name, ok := modRelativePath(rel); ok {
-				stats.ModFiles = append(stats.ModFiles, name)
-			}
 			reader, err := e.open()
 			if err != nil {
 				return stats, fmt.Errorf("读取归档文件 %s 失败: %w", rel, err)

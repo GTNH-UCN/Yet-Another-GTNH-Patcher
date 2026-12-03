@@ -1,8 +1,8 @@
 # YAGP 使用指南
 
-本指南对应 **2.0.0**。下载入口见 [README](../README.md#下载与运行)。
+本指南对应 **2.0.1**。下载入口见 [README](../README.md#下载与运行)。
 
-本文同时记录评审后工作区的未发布修补行为；修补尚不包含在公开的 v2.0.0 二进制中，状态见[评审交接](REVIEW_2.0.md)。
+2.0.1 延续完整清单同步，不再维护 1.0 的受管 Mod 名单。文件名中的旧标记不再决定管理范围。
 
 ## 选择正确的游戏目录
 
@@ -94,7 +94,7 @@ PgUp / PgDn 按当前可见列表翻页，从默认“继续”焦点也可浏�
 | --- | --- | --- |
 | Windows 偏好配置 | `%AppData%\yagp\config.json` | 当前游戏路径、最多 8 个最近路径、代理、线程数和补丁源等 |
 | Linux 偏好配置 | `$XDG_CONFIG_HOME/yagp/config.json`；未设置时为 `~/.config/yagp/config.json` | 同上 |
-| 实例状态 | `<实际游戏目录>/.yagp-state.json` | 汉化标签 / 摘要、补丁仓库 / 版本、更新时间及受管 Mod 名单 |
+| 实例状态 | `<实际游戏目录>/.yagp-state.json` | 汉化标签 / 摘要、补丁仓库 / 版本、更新时间 |
 | 下载暂存 | 系统临时目录中的 `yagp-translation-*` / `yagp-modpatch-*` | 校验完成后再安装；正常结束时清理 |
 | Patch 备份 | 实例 `.yagp-backups/` | 被替换/删除的旧文件及操作记录，供人工恢复 |
 | 本地忽略 | 实例 `mods/.yagcignore` | 精确路径列表，仅免除清单外文件删除 |
@@ -143,16 +143,16 @@ Patch main 的 API 查询遇到 403/429 时，会按相同代理配置读取 Git
 Windows PowerShell：
 
 ```powershell
-.\yagp-windows-amd64.exe --version
-.\yagp-windows-amd64.exe --doctor
-.\yagp-windows-amd64.exe --dir "D:\Games\GTNH\.minecraft"
+.\yagp-v2.0.1-windows-amd64.exe --version
+.\yagp-v2.0.1-windows-amd64.exe --doctor
+.\yagp-v2.0.1-windows-amd64.exe --dir "D:\Games\GTNH\.minecraft"
 ```
 
 Linux：
 
 ```bash
-./yagp-linux-amd64 --version
-./yagp-linux-amd64 --doctor
+./yagp-v2.0.1-linux-amd64 --version
+./yagp-v2.0.1-linux-amd64 --doctor
 ```
 
 `--doctor` 分别诊断代理、客户端版本、目录、实例状态、汉化仓库及 Patch main 清单，各网络项目使用独立超时。本地目录或状态错误不会被报告为远端仓库故障；停用 Patch 时会明确标注。不执行更新任务，但目录校验包含一次临时写入权限探测。分享输出前遮盖个人路径和网络中的敏感地址。反馈问题时附上客户端版本、系统 / 架构、失败任务、具体错误和补丁提交 SHA。

@@ -25,7 +25,6 @@ type InstanceState struct {
 	ModPatchRepo      string    `json:"mod_patch_repo,omitempty"`
 	ModPatchVersion   string    `json:"mod_patch_version,omitempty"`
 	ModPatchUpdatedAt time.Time `json:"mod_patch_updated_at,omitempty"`
-	ManagedMods       []string  `json:"managed_mods,omitempty"`
 }
 
 // LoadState 读取目标游戏目录下的 .yagp-state.json；若尚未生成则返回空状态。

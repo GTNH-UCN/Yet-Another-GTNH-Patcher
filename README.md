@@ -4,29 +4,29 @@
 
 ## 下载与运行
 
-前往 [v2.0.0 Release](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/releases/tag/v2.0.0) 下载与你的系统、处理器架构对应的文件：
+前往 [v2.0.1 Release](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/releases/tag/v2.0.1) 下载与你的系统、处理器架构对应的文件：
 
 | 系统 | 架构 | 可执行文件 |
 | --- | --- | --- |
-| Windows | x64 / amd64，常见 Intel、AMD 电脑 | `yagp-windows-amd64.exe` |
-| Windows | ARM64 | `yagp-windows-arm64.exe` |
-| Linux | x64 / amd64 | `yagp-linux-amd64` |
-| Linux | ARM64 | `yagp-linux-arm64` |
+| Windows | x64 / amd64，常见 Intel、AMD 电脑 | `yagp-v2.0.1-windows-amd64.exe` |
+| Windows | ARM64 | `yagp-v2.0.1-windows-arm64.exe` |
+| Linux | x64 / amd64 | `yagp-v2.0.1-linux-amd64` |
+| Linux | ARM64 | `yagp-v2.0.1-linux-arm64` |
 
-Release 同时提供 ZIP / tar.gz 压缩包和 `SHA256SUMS.txt`。Windows 可以直接运行 `.exe`；建议在 Windows Terminal 或 PowerShell 中启动，以便查看完整界面和错误信息。
+Release 同时提供 ZIP / tar.gz 压缩包和 `yagp-v2.0.1-SHA256SUMS.txt`。Windows 可以直接运行 `.exe`；建议在 Windows Terminal 或 PowerShell 中启动，以便查看完整界面和错误信息。
 
 ```powershell
 # Windows PowerShell，在下载文件所在目录运行
-.\yagp-windows-amd64.exe
+.\yagp-v2.0.1-windows-amd64.exe
 
 # 也可以直接指定游戏实例目录
-.\yagp-windows-amd64.exe --dir "D:\Games\GTNH\.minecraft"
+.\yagp-v2.0.1-windows-amd64.exe --dir "D:\Games\GTNH\.minecraft"
 ```
 
 ```bash
 # Linux，以 x64 为例
-chmod +x ./yagp-linux-amd64
-./yagp-linux-amd64
+chmod +x ./yagp-v2.0.1-linux-amd64
+./yagp-v2.0.1-linux-amd64
 ```
 
 ## 第一次使用
@@ -56,11 +56,11 @@ chmod +x ./yagp-linux-amd64
 偏好配置保存于 Windows 的 `%AppData%\yagp\config.json`，Linux 的 `$XDG_CONFIG_HOME/yagp/config.json`（未设置时为 `~/.config/yagp/config.json`）。配置损坏或读取失败时保留原文件并报错，不静默重置为默认值。每个游戏实例另外保存 `.yagp-state.json`，记录已应用的版本；它不是实例备份。主界面按 `l` 可查看本次会话的完整日志。
 
 ```powershell
-.\yagp-windows-amd64.exe --version
-.\yagp-windows-amd64.exe --doctor
+.\yagp-v2.0.1-windows-amd64.exe --version
+.\yagp-v2.0.1-windows-amd64.exe --doctor
 ```
 
-`--doctor` 输出代理、客户端版本清单、目录校验及汉化仓库诊断，不执行补丁安装。分享诊断结果时可先遮盖个人路径。
+`--doctor` 输出代理、客户端版本清单、目录/状态校验及汉化和 Patch 仓库诊断，不执行补丁安装。分享诊断结果时可先遮盖个人路径。
 
 ## 从源码构建
 
@@ -72,7 +72,7 @@ go vet ./...
 go build -o bin/yagp ./cmd/yagp
 
 # Linux / Bash 下交叉编译 Windows x64
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/yagp-windows-amd64.exe ./cmd/yagp
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/yagp-v2.0.1-windows-amd64.exe ./cmd/yagp
 ```
 
 ## 开发与发布文档

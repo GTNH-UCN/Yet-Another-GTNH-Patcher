@@ -619,3 +619,36 @@ func TestV2StateLinkIntroducedBeforeSaveFailsClosed(t *testing.T) {
 	}
 	assertBody(t, dir, "mods/data.json", "{}")
 }
+
+func TestFullSnapshotDoesNotMaintainFormerManagedList(t *testing.T) {
+	dir := t.TempDir()
+	writePatchTestFile(t, dir, "mods/keep.jar", "keep")
+	for _, name := range []string{"Old-1.jar", "marked__yagp__.jar", "__yagp__legacy.jar"} {
+		writePatchTestFile(t, dir, "mods/"+name, "old")
+	}
+	writePatchTestFile(t, dir, StateFileName, `{"translation_tag":"translation-v1","managed_mods":["keep.jar","marked__yagp__.jar","../../saves/level.dat"]}`)
+	p := v2Prepare(t, dir, v2Check(map[string]string{"mods/keep.jar": "keep"}, ""))
+	want := []string{"Old-1.jar", "__yagp__legacy.jar", "marked__yagp__.jar"}
+	if !reflect.DeepEqual(p.RemovalPaths, want) {
+		t.Fatalf("旧名单或后缀影响完整清单候选: %v", p.RemovalPaths)
+	}
+	stats, err := ApplyPreparedModPatch(context.Background(), p, want, nil, nil)
+	if err != nil || stats.Removed != len(want) {
+		t.Fatalf("完整清单同步失败: %+v %v", stats, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, StateFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state map[string]json.RawMessage
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := state["managed_mods"]; exists {
+		t.Fatal("成功状态仍在维护旧受管名单")
+	}
+	if string(state["translation_tag"]) != `"translation-v1"` {
+		t.Fatal("移除旧名单丢失汉化状态")
+	}
+	assertBody(t, dir, "mods/keep.jar", "keep")
+}
