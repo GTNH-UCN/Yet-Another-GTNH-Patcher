@@ -39,6 +39,9 @@ jobs:
       - name: Run unit tests (including version.json schema check)
         run: go test -v -race ./...
 
+      - name: Test release publication guards
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_release.py
+
       - name: Cross-compile Windows & Linux binaries
         run: |
           mkdir -p dist

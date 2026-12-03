@@ -1,0 +1,126 @@
+# YAGP 2.0 只读评审交接
+
+本文件保留 2026-12-03 的评审基线，并在文末记录两路评审复核后的修补与验证。用户已批准源码修补、本地提交及后续 review-fix-commit 循环；发布与强制升级保持暂停。本地修补不属于已公开的 v2.0.0。
+
+## 仓库与评审基线
+
+| 项目 | 本机工作区 | 代码或资源基线 |
+| --- | --- | --- |
+| YAGP | `/home/deckadmin/dev/gtnh-sync` | `1228dbeeaeb205b62071505aaa4d87efe7523ab2` → `9365e2348572c311816440ae6cf42f90833a01fb`；签名标签 `v2.0.0` 指向后者 |
+| Patch | `/home/deckadmin/dev/gtnh2026-patch` | `ac6ff65cbe6d3936950d35f995e0326ca1d9f751` → `1c07007e9d23b393b4a192a0f1a0ee14618e06fc`，包括完整包迁移与后续 Mod 调整 |
+
+最初工作区另有未提交文档，评审后的本地提交包含源码、测试与文档修补，后续评审须同时查看新增提交以及 `git diff` 和未跟踪的本文件。开始前重新核对状态与 HEAD；若已出现后续提交，记录新的评审范围，不假定上述区间覆盖后来变化。
+
+```bash
+git -C /home/deckadmin/dev/gtnh-sync status --short --branch
+git -C /home/deckadmin/dev/gtnh-sync diff 1228dbeeaeb205b62071505aaa4d87efe7523ab2..9365e2348572c311816440ae6cf42f90833a01fb
+git -C /home/deckadmin/dev/gtnh-sync diff
+git -C /home/deckadmin/dev/gtnh2026-patch status --short --branch
+git -C /home/deckadmin/dev/gtnh2026-patch diff --stat ac6ff65cbe6d3936950d35f995e0326ca1d9f751..1c07007e9d23b393b4a192a0f1a0ee14618e06fc
+git -C /home/deckadmin/dev/gtnh2026-patch diff
+```
+
+只读评审不修改代码、资源、清单或 Git 索引，不提交、推送、移动标签、重跑发布或调整升级策略。运行验证时使用隔离的临时实例和缓存，不对真实游戏目录执行同步或删除。
+
+## 建议的两路分工
+
+| 评审线 | 重点与入口 | 需要交付的结论 |
+| --- | --- | --- |
+| A：同步与文件安全 | `internal/patcher`，并追踪 `gamedir`、`netclient` 的相关边界；检查清单解析、固定提交、递归路径、忽略、备份、链接、取消和失败状态 | 有实际触发条件的缺陷，文件及行号，受影响路径，最小复现或测试证据 |
+| B：交互与分发契约 | `internal/tui`、配置/版本调用方，以及 Patch 的生成器、工作流、真实清单与文档；检查确认选择、汉化衔接、发布兼容和目录还原 | 用户操作到实际文件行为是否一致，客户端与生成器是否遵守同一协议，文档是否夸大保障 |
+
+两路均应核对另一端接口，避免只看单个函数；相同发现合并报告。区分代码证据、测试结果和未验证的推测，不以测试通过替代调用链审查。代理由用户另行安排，本文件本身不启动委派。
+
+## 应满足的行为
+
+- Patch 仅接受 main 固定提交的 schema 2 完整清单；文件从同一提交下载，不回退到旧 Release、整包或分支树。文件路径、摘要、显式大小和空目录均受验证。
+- 原包、附属 Mod 和子目录资源采用相同规则。删除候选是 `mods/` 中未被目标清单及本地忽略列表保留的文件；配置目录的额外文件不被清理。
+- 每项默认删除，焦点默认继续；文件行上的 Enter 只切换选项，继续按钮上的 Enter 才执行。取消不保存选择，确认只覆盖当次精确候选。
+- `.yagcignore` 是本地精确路径列表，不接受通配符；不能阻止目标文件校验或安装。保留旧版本仍可能造成重复 Mod，客户端不进行 Mod ID 或依赖兼容性推断。
+- 全部下载校验、备份和身份复核完成后才修改目标。安装、删除及状态写入失败可能留下部分结果，必须准确报告并保留恢复资料，不承诺自动回滚。
+- 安全的实例内部链接继续支持；检查循环、别名、完整链接链的删除顺序、保留文件依赖、备份及管理文件的重定向。自身安装引起的别名变化不能掩盖外部修改。
+- 一键更新先确认 Patch，再运行汉化，并在原固定清单下受控刷新目标身份；删除候选和忽略规则不能因此扩大或失去身份检查。
+- 扫描、哈希、下载、应用和最终验证应处理取消；注意单文件替换、日志保存和成功状态保存之间的实际顺序。状态文件不是实例锁，不能保证多进程同时更新安全。
+
+当前 Patch 清单为 299 项：275 个 Mod 目录文件、24 个配置文件，另声明空目录 `mods/1.7.10`。已移除 flamechunk，只发布 `vendingmachine-0.4.104__yagp__.jar`，旧 0.4.105 不在仓库及清单内。玩家若忽略本地旧版，仍可能自行保留它。
+
+## 已有验证与限制
+
+- YAGP 的 `go test ./...`、`go vet ./...` 和 Windows/Linux × amd64/arm64 本地构建通过。[CI](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/actions/runs/47027290168) 包含 Windows 原生测试和 Linux 竞态检查，结果成功。本机未安装 C 编译器，不能将本机普通测试当作本机 race 结果。
+- 删除选择页在 80×24、100×30 的实际 Model.View 渲染中检查过长英文/中文路径、按钮及键提示，并验证文件行 Enter 不提交。尚未验证四种平台上的全部真实终端、字体和游戏交互。
+- 完整包初始快照 `fdf939f` 的 300 项资源在临时实例中通过完整同步、hash、空目录、替换/删除备份、忽略和第二次零下载验证；正式 GitHub 下载又补齐 10 个嵌套或含 `+` 文件名资源，核对了完整目标集合。这些实际资源验证使用临时测试覆盖文件，不属于仓库长期保留的 CI 测试。
+- 后续 `1c07007` 调整通过本地 299 项完整清单检查、远端树/清单核对、新 JAR 下载 SHA-256 校验及 [Patch CI](https://github.com/GTNH-UCN/GTNH2026-Patch/actions/runs/47035209958)。此次资源调整没有重新做整包空实例下载，也没有启动 Minecraft 验证 Mod 运行兼容性。
+- 原基线 Patch 生成器的 11 项测试涵盖递归资源、空目录在新检出中的保留、非法路径、链接、冲突及清单差异。资源清单通过 CI 不代表 Mod 之间必然兼容。
+
+可在对应仓库中选择与发现相关的验证；没有新变化或疑点时不必重复全部检查：
+
+```bash
+# YAGP，Go 版本以 go.mod 为准；测试使用临时目录及本地 HTTP 服务。
+go test ./...
+go vet ./...
+go test -race ./...  # 需要 CGO 和可用 C 编译器
+
+# Patch，Python 3.12+；--check 不生成或修改清单。
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_build_manifest.py
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/build_manifest.py --check
+```
+
+## 发布交接与仍暂停的步骤
+
+v2.0.0 的 [Release 工作流](https://github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/actions/runs/47033732294) 已成功，公开 Release 有九个附件；复核已完成全部九个附件的下载摘要验证：SHA256SUMS.txt 匹配 API digest，八个产物均匹配清单和 API digest，四个压缩包内二进制与独立附件一致。四平台公开二进制的实机运行和游戏验收仍未完成。Patch main 两次发布均已核对远端，旧 Patch Release `build-3-1` 保留不变。
+
+客户端 `version.json` 的三档版本仍均为 1.0.0。强制升级步骤已由用户暂停；后续只读 review 不应修改该文件或把暂停解释为可自动恢复。完成评审并另行恢复发布流程后，再处理产物验收和策略更新。
+
+评审报告应包含已覆盖范围、按严重度排序的可操作发现、明确未验证项，以及是否仍有发布阻塞；没有发现时也说明证据及范围限制。
+
+
+## 评审后修补记录（2026-12-03，未发布）
+
+结论：已按批准计划修补下列真实缺陷，本地全套测试、静态检查和四目标构建通过。**不恢复发布或强制升级**；Windows 原生新增用例、竞态检测和真实发布流程仍需在具备条件且获准的环境验证。既有 v2.0.0 标签及 version.json 未变；后续应以新版本交付修补。用户随后要求修补完成后本地提交，并持续复审至连续两轮无新问题；本轮记录作为首次修补的验证依据。
+
+### 复核处置与回归证据
+
+编号对应另一路评审报告，文件位置使用函数名，避免后续增行导致行号失效。
+
+| 报告项 | 二次核实与最小修补 | 长期回归证据 |
+| --- | --- | --- |
+| 1：绝对目录链接/Junction | `inventory.go:identify` 在 Lstat/Readlink 前规范化父目录，仍通过 os.Root 访问 | `TestAbsoluteDirectoryLinksAndJunctions`；本地绝对链接通过，Junction 分支待 Windows 执行 |
+| 2：API 限流 | `modpatch.go:resolveMainRevision` 对 403/429 读取 Git main 精确引用，共用 HTTP 客户端；“直连 API”不等于绕过代理，原代码也使用代理客户端 | `modpatch_network_test.go` 覆盖不同 HEAD、限流、固定 SHA URL、错误公告、取消及非限流不回退 |
+| 3：状态误报 | `CheckModPatch` 区分传输与清单错误；`view.go:formatModPatchStatus` 显示实际原因 | `TestPatchStatusUsesRealCheckFailures` 走真实检查失败返回值 |
+| 4：反向文件别名 | `prepared.go:acceptInstalledAliases` 与安装后的真实目标比较身份，避免把普通文件与 symlink inode 比较 | `TestInverseInstalledAliasUpdatesWithoutFalseTamper`，验证内容、备份及链接保留 |
+| 5a：大小写别名误删 | `filesystem.go:checkRemovalDependency` 核对真实目录项，发现同项不同拼写先报错；不把两个大小写不同的硬链接混为一项 | `TestCaseDistinctHardlinksRemainSeparateEntries` 本地通过；`TestCaseAliasDependencyUsesActualDirectoryEntry` 在敏感卷跳过，待不敏感卷运行 |
+| 5b：忽略项大小写身份漏检 | `inventory.go:lookupInventory` 精确查找优先，再按平台路径键匹配；`prepared.go:recheck` 使用相同规则 | `TestIgnoredCaseVariantStillDetectsChanges`，仅 Windows 运行，本地跳过 |
+| 5c：父目录冲突与忽略拼写 | `manifest.go:validateArchivePaths` 登记隐式父目录；`scanMods` 不允许不同实体的 `.YAGCIGNORE` 静默失效 | `TestManifestAndArchiveRejectParentCaseConflicts`、`TestManagementIgnoreSpellingNeverSilentlyDisablesRules` |
+| 6：删除依赖链 | `filesystem.go:linkTargetEntry` 保留 readlink 原文，先 EvalSymlinks 父路径再计算实例相对路径；依赖检查与排序共用 | `TestLinkParentDotDotCannotBreakRetainedFile`、`TestDeletionOrderingPreservesPhysicalParentSemantics` |
+| 7：默认继续翻页 | `update.go:pageRemoval` 从当前视口翻页，按实际行高计算；没有改变默认继续和 Enter 语义 | `TestRemovalPagesFromContinueFollowVisiblePage`，覆盖 80×24、96×28、100×30、160×45 |
+| 8：汉化覆盖管理数据 | `archive.go` 在包装剥离、目标预检及应用时检查管理路径与解析目标 | `TestTranslationCannotOverwriteManagementData`，直接/链接访问均在写入前失败 |
+| 9 的父路径占用 | `gamedir/path.go:ResolveTarget` 要求现存祖先为目录，提前拒绝文件占父目录 | `path_test.go` 覆盖 followFinal 两种方式；Windows 原生待运行 |
+| 10：重复哈希与取消误报 | 同次 scanMods 摘要在准备、重检及最终校验中复用，不跨阶段缓存；本地检查返回错误；TUI 汉化/Patch 分别拥有超时 | `TestLocalCleanDistinguishesDifferencesAndErrors`、`TestCheckModPatchDoesNotSwallowLocalCancellation`，另有既有身份变更及取消测试 |
+| 11 的小文件双请求 | `netclient.DownloadURL` 接收清单已知大小，小于分片阈值直接完整 GET；下载校验响应取消 | `known_size_test.go` 覆盖零/小/大文件、取消哈希及取消后不替换目标 |
+| 12：SHA 截断 | `view.go` 先显示双方 12 位 SHA，完整 SHA 写会话日志 | `TestPatchRevisionsRemainVisibleInExistingCards`，80×24 至 200×50；保留卡片样式 |
+| 13：doctor 归因与覆盖 | `cmd/yagp:writeDoctorReport` 本地状态与远端检查分离，增加 Patch 清单诊断，各网络检查独立超时 | `cmd/yagp/main_test.go` |
+| 14 的可达交互问题 | 调整目录页代理提示、恢复输入焦点、确认目录后的返回页及 Windows 候选去重 | `review_regressions_test.go` 的强制升级、代理提示和候选测试；未重做页面 |
+| 15：发布覆盖和倒退 | `release.yml` 固定 tag SHA，同标签串行，两次检查公开状态；先 draft 附件后公开，再按最新 main 校验策略；新增 `cmd/release-policy` 只输出候选 | helper Go 测试与 `scripts/test_check_release.py` 五项；真实 Actions 尚未执行 |
+| 16 的误删配置/只读链接/只读状态 | `removalTarget` 检查真正 unlink 的目录项，拒绝清理其他资源根；最终文件链接不检查目标写权限；汉化提前检查状态可写 | `TestDirectoryAliasCannotCleanOtherPayloadRoots`、`TestRemoveFileLinkKeepsReadonlyConfigTarget`、`TestTranslationReadonlyStateFailsBeforeDownload` |
+| 独立复核：资源字节与 size | Patch `.gitattributes` 对 mods/config 关闭换行转换；生成器拒绝 bool、float、缺失/null、负数和溢出 size | Patch 生成器新增两项，包含临时 Git 仓库 autocrlf 的 LF/CRLF/二进制保真验证 |
+
+### 不采纳或明确边界
+
+- 报告 4 的“忽略文件不应被目标链接覆盖”：忽略仅免除额外文件删除，不免除清单目标安装。保留安全内部文件链接和备份行为，只修身份误判，不扩大忽略权限。
+- 报告 9 的“先删除占位文件以完成文件转目录升级”及“自动清理断链”：会改变已批准的先校验/安装后删除策略，未实施。现在提前报错并提示用户自行调整，避免用清理扩大安装权限。
+- 报告 11 的超大 Content-Range 导致 buildChunks OOM：未证实为正常同步的可达故障；现有路径在分片构造前创建并 Truncate 目标文件。未引入任意单文件大小上限或宣称该算术边界已经修复。
+- 报告 14 的日志返回兜底、放大窗口后的滚动：没有复现为可达功能故障，不增加推测性状态分支。
+- 报告 16 的通用 `backups/` 黑名单：没有本客户端实际受影响路径证据，可能影响合法共享资源目录，不扩大保留名范围。YAGP 自身 `.yagp-backups` 仍严格保护。
+- `original_mode` 记录原目录项 Lstat 模式，链接条目不是其目标模式。补充手动恢复说明，不把现有日志解释为自动权限恢复协议。
+- `ManagedMods` 保留状态兼容性，不趁此次修补移除字段。
+- 未实现 fsync 崩溃持久化、全实例事务、自动回滚或多进程锁；文档明确断电后必须核对实际数据。
+
+### 本轮实际验证及尚未验证项
+
+- 工具：本机 Go 1.27.4，`GOCACHE=/tmp/yagp-go-cache`、`GOPROXY=off`、`GOTOOLCHAIN=local`。`go test ./...`、`go vet ./...` 全部通过。测试使用临时实例和本地 HTTP 服务，不操作真实玩家目录。
+- Windows/Linux × amd64/arm64 四个目标交叉构建通过，输出到 `/tmp/yagp-review-build.lCjesH/`。本机 Linux amd64 的 `--version` 正常输出 `v2.0.0 (commit: dev, built: local)`，这是未注入发布元数据的工作区构建，不是新发布或公开附件运行验收。
+- 发布保护 Python 5 项、Patch Python 13 项通过；`build_manifest.py --check` 验证 299 文件及 1 空目录。两仓资源/manifest 无差异；两仓 `git diff --check`、Go 格式检查及 workflow YAML/Bash 语法检查通过。
+- TUI 测试直接调用 Model.Update/View，验证翻页、焦点、SHA、卡片和终端宽高边界；本轮未改 styles.go，未做 Windows Terminal 字体及真实终端人工视觉验收。
+- 本机无 gcc/clang，未跑本轮 race；旧基线 CI 成功不能代表本轮竞态验证。新增 Windows Junction、忽略大小写和父路径用例尚未在 Windows 原生执行；Linux 大小写不敏感卷尚未实测；Windows 8.3 短路径也未实测。
+- 公开九附件的字节校验已完成；四平台公开二进制运行、新版 299 项整包空实例网络同步和 Minecraft Mod 兼容性仍未验收，旧的 300 项临时实例证据不能替代这些项目。
+- 新发布工作流仅做本地语法与门禁测试，未触发 GitHub Actions、上传、公开、打标签、推送或升级策略修改。上述未验证项保持显式记录，不能把本轮修补解释为发布放行。

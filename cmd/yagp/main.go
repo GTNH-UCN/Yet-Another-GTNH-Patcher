@@ -4,7 +4,10 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/config"
@@ -64,53 +67,81 @@ func main() {
 }
 
 func runDoctor(cfg config.Config, cfgPath string) {
-	fmt.Printf("=== Yet-Another-GTNH-Patcher 诊断报告 (v%s) ===\n", version.Version)
-	fmt.Printf("配置文件: %s\n", cfgPath)
-	fmt.Printf("下载并发: %d 线程\n", cfg.DownloadThreads)
-
 	pState := proxy.Resolve(cfg.ProxyMode, cfg.CustomProxyURL)
-	if pState.UsingProxy {
-		fmt.Printf("代理状态: 已启用代理 -> %s (%s)\n", pState.DisplayAddr(), pState.Source)
-	} else {
-		fmt.Printf("代理状态: [直连告警] 未使用代理 (%s)\n", pState.Source)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
-
-	probe := netclient.ProbeGitHub(ctx, pState)
-	if probe.Reachable {
-		fmt.Printf("网络连通: GitHub API 可达 (延迟 %dms, 剩余匿名配额 %d)\n", probe.Latency.Milliseconds(), probe.RateRemaining)
-	} else {
-		fmt.Printf("网络连通: GitHub API 不可达 (%s)\n", probe.ErrMessage)
-	}
-
 	client := netclient.NewHTTPClient(pState, 12*time.Second)
-	upRes, upErr := version.CheckRemote(ctx, client, cfg.AppRepo, "main")
-	if upErr != nil {
-		fmt.Printf("版本自检: 检测失败 (%v)\n", upErr)
-	} else if upRes.Unpublished {
-		fmt.Printf("版本自检: 本地 v%s（远端仓库尚未推送首个 version.json）\n", version.Version)
+	defer client.CloseIdleConnections()
+	writeDoctorReport(os.Stdout, cfg, cfgPath, pState, client, netclient.ProbeGitHub)
+}
+
+// writeDoctorReport 独立诊断本地状态与远端来源，不把实例错误归为仓库故障。
+func writeDoctorReport(out io.Writer, cfg config.Config, cfgPath string, pState proxy.State, client *http.Client, probeGitHub func(context.Context, proxy.State) netclient.ProbeResult) {
+	fmt.Fprintf(out, "=== Yet-Another-GTNH-Patcher 诊断报告 (v%s) ===\n", version.Version)
+	fmt.Fprintf(out, "配置文件: %s\n", cfgPath)
+	fmt.Fprintf(out, "下载并发: %d 线程\n", cfg.DownloadThreads)
+	if pState.UsingProxy {
+		fmt.Fprintf(out, "代理状态: 已启用代理 -> %s (%s)\n", pState.DisplayAddr(), pState.Source)
 	} else {
-		fmt.Printf("版本自检: 本地 v%s / 远端最新 v%s (等级=%d)\n", upRes.CurrentVersion, upRes.Manifest.LatestVersion, upRes.Level)
+		fmt.Fprintf(out, "代理状态: [直连告警] 未使用代理 (%s)\n", pState.Source)
+	}
+
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 12*time.Second)
+	probe := probeGitHub(probeCtx, pState)
+	cancelProbe()
+	if probe.Reachable {
+		fmt.Fprintf(out, "网络连通: GitHub API 可达 (延迟 %dms, 剩余匿名配额 %d)\n", probe.Latency.Milliseconds(), probe.RateRemaining)
+	} else {
+		fmt.Fprintf(out, "网络连通: GitHub API 不可达 (%s)\n", probe.ErrMessage)
+	}
+
+	versionCtx, cancelVersion := context.WithTimeout(context.Background(), 12*time.Second)
+	upRes, upErr := version.CheckRemote(versionCtx, client, cfg.AppRepo, "main")
+	cancelVersion()
+	if upErr != nil {
+		fmt.Fprintf(out, "版本自检: 检测失败 (%v)\n", upErr)
+	} else if upRes.Unpublished {
+		fmt.Fprintf(out, "版本自检: 本地 v%s（远端仓库尚未推送首个 version.json）\n", version.Version)
+	} else {
+		fmt.Fprintf(out, "版本自检: 本地 v%s / 远端最新 v%s (等级=%d)\n", upRes.CurrentVersion, upRes.Manifest.LatestVersion, upRes.Level)
 	}
 
 	if cfg.GameDir != "" {
 		val := gamedir.Validate(cfg.GameDir)
-		cfg.GameDir = val.CleanedPath
-		fmt.Printf("目录校验: valid=%v | %s (%s)\n", val.Valid, val.CleanedPath, val.Summary)
+		fmt.Fprintf(out, "目录校验: valid=%v | %s (%s)\n", val.Valid, val.CleanedPath, val.Summary)
+		if val.Valid {
+			if _, err := patcher.LoadState(val.CleanedPath); err != nil {
+				fmt.Fprintf(out, "实例状态: 读取失败 (%v)\n", err)
+			} else {
+				fmt.Fprintln(out, "实例状态: 可读取（尚无记录时按未安装处理）")
+			}
+		}
 	} else {
-		fmt.Println("目录校验: 尚未设置游戏目录")
+		fmt.Fprintln(out, "目录校验: 尚未设置游戏目录")
 	}
 
-	tChk, tErr := patcher.CheckTranslation(ctx, client, cfg.TranslationRepo, cfg.GameDir)
+	// 远端诊断不读取实例；无效目录或损坏状态不会妨碍核查仓库是否可用。
+	translationCtx, cancelTranslation := context.WithTimeout(context.Background(), 12*time.Second)
+	tChk, tErr := patcher.CheckTranslation(translationCtx, client, cfg.TranslationRepo, "")
+	cancelTranslation()
 	if tErr != nil {
-		fmt.Printf("汉化仓库: 查询失败 (%v)\n", tErr)
+		fmt.Fprintf(out, "汉化仓库: 查询失败 (%v)\n", tErr)
 	} else {
 		size := "大小未知"
 		if tChk.Asset.Size >= 0 {
 			size = fmt.Sprintf("%d bytes", tChk.Asset.Size)
 		}
-		fmt.Printf("汉化仓库: 最新 Release %s | 附件 %s (%s)\n", tChk.RemoteRelease.TagName, tChk.Asset.Name, size)
+		fmt.Fprintf(out, "汉化仓库: 最新 Release %s | 附件 %s (%s)\n", tChk.RemoteRelease.TagName, tChk.Asset.Name, size)
+	}
+
+	if strings.TrimSpace(cfg.ModPatchRepo) == "" {
+		fmt.Fprintln(out, "Patch 仓库: 已停用")
+		return
+	}
+	patchCtx, cancelPatch := context.WithTimeout(context.Background(), 12*time.Second)
+	pChk, pErr := patcher.CheckModPatch(patchCtx, client, cfg.ModPatchRepo, "")
+	cancelPatch()
+	if pErr != nil {
+		fmt.Fprintf(out, "Patch 仓库: 查询失败 (%v)\n", pErr)
+	} else {
+		fmt.Fprintf(out, "Patch 仓库: %s | main %s | %s\n", pChk.Repo, pChk.RemoteVersion, pChk.StatusNote)
 	}
 }

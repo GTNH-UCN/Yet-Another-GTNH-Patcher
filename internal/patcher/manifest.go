@@ -119,19 +119,25 @@ func isPatchPayload(rel string, isDir bool) bool {
 }
 
 func validateArchivePaths(entries []archiveEntry) error {
-	paths := make(map[string]bool, len(entries))
+	type pathEntry struct {
+		name      string
+		directory bool
+	}
+	paths := make(map[string]pathEntry, len(entries))
+	explicit := make(map[string]bool, len(entries))
 	for _, entry := range entries {
 		key := strings.ToLower(entry.relPath)
-		if _, exists := paths[key]; exists {
+		if explicit[key] {
 			return fmt.Errorf("补丁存在重复或大小写冲突路径: %s", entry.relPath)
 		}
-		paths[key] = entry.isDir
-	}
-	for rel := range paths {
-		for parent := path.Dir(rel); parent != "."; parent = path.Dir(parent) {
-			if isDir, exists := paths[parent]; exists && !isDir {
-				return fmt.Errorf("补丁文件与目录路径冲突: %s", rel)
+		explicit[key] = true
+		for rel, directory := entry.relPath, entry.isDir; rel != "."; rel, directory = path.Dir(rel), true {
+			key := strings.ToLower(rel)
+			current := pathEntry{name: rel, directory: directory}
+			if previous, exists := paths[key]; exists && previous != current {
+				return fmt.Errorf("补丁大小写或文件与目录路径冲突: %s 与 %s", previous.name, rel)
 			}
+			paths[key] = current
 		}
 	}
 	return nil

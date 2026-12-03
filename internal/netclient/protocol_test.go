@@ -173,7 +173,7 @@ func TestDownloadRejectsOtherRangeFailures(t *testing.T) {
 		return resp, nil
 	})}
 	dest := filepath.Join(t.TempDir(), "file")
-	if err := DownloadURL(context.Background(), client, 8, "https://example.com/file", "", dest, nil); err == nil || calls != 1 {
+	if err := DownloadURL(context.Background(), client, 8, -1, "https://example.com/file", "", dest, nil); err == nil || calls != 1 {
 		t.Fatalf("unexpected success/retry: %v calls=%d", err, calls)
 	}
 	if _, err := os.Stat(dest); !os.IsNotExist(err) {
@@ -194,7 +194,7 @@ func TestUnknownSizeStillUsesMultipart(t *testing.T) {
 		return resp, nil
 	})}
 	dest := filepath.Join(t.TempDir(), "file")
-	if err := DownloadURL(context.Background(), client, 4, "https://example.com/file", "", dest, nil); err != nil {
+	if err := DownloadURL(context.Background(), client, 4, -1, "https://example.com/file", "", dest, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(dest)

@@ -41,6 +41,15 @@ func ResolveTarget(rootPath, rel string, followFinal bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("解析目标链接 %s 失败: %w", rel, err)
 	}
+	if len(suffix) > 0 {
+		info, err := os.Stat(resolved)
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("目标 %s 的父路径不是目录: %s", rel, resolved)
+		}
+	}
 	for i := len(suffix) - 1; i >= 0; i-- {
 		resolved = filepath.Join(resolved, suffix[i])
 	}

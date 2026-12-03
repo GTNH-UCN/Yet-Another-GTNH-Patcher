@@ -395,11 +395,12 @@ func DownloadAsset(
 	return fmt.Errorf("下载附件 %s 失败: %w", asset.Name, lastErr)
 }
 
-// DownloadURL 使用多线程/自适应策略下载任意 URL 至目标文件并可选校验 SHA-256。
+// DownloadURL 根据已知字节数选择单流或分片，并可选校验 SHA-256；knownSize 为 -1 表示未知。
 func DownloadURL(
 	ctx context.Context,
 	client *http.Client,
 	threads int,
+	knownSize int64,
 	rawURL string,
 	expectedSHA256 string,
 	destPath string,
@@ -411,7 +412,7 @@ func DownloadURL(
 	if strings.HasPrefix(rawURL, "https://api.github.com/repos/") && strings.Contains(rawURL, "/contents/") {
 		accept = "application/vnd.github.raw+json"
 	}
-	return downloadSmart(ctx, client, rawURL, accept, -1, threads, expectedSHA, destPath, onProgress)
+	return downloadSmart(ctx, client, rawURL, accept, knownSize, threads, expectedSHA, destPath, onProgress)
 }
 
 type rangeChunk struct {
@@ -421,7 +422,7 @@ type rangeChunk struct {
 
 // downloadSmart 先发起首字节 Range 探测以解析 CDN 最终重定向 URL 与分片支持情况：
 // - 若支持 206 Partial Content 且体积足够，使用动态任务队列并发分片下载；
-// - 若服务端忽略 Range 直接返回 200 OK 或体积较小，直接复用当前流单线程写入，零浪费请求。
+// - 已知小文件直接完整 GET；服务端忽略 Range 返回 200 时复用响应体。
 func downloadSmart(
 	ctx context.Context,
 	client *http.Client,
@@ -432,6 +433,12 @@ func downloadSmart(
 	destPath string,
 	onProgress func(ProgressReport),
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if knownSize >= 0 && knownSize < minMultipartSize {
+		threads = 1
+	}
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return err
 	}
@@ -633,9 +640,12 @@ func downloadMultipart(
 	closed = true
 
 	if expectedSHA != "" {
-		if err := verifyFileSHA256(tmpPath, expectedSHA); err != nil {
+		if err := verifyFileSHA256(ctx, tmpPath, expectedSHA); err != nil {
 			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return os.Rename(tmpPath, destPath)
 }
@@ -874,10 +884,16 @@ func saveSingleStream(
 			return fmt.Errorf("SHA-256 校验不匹配（期望 %s，实际 %s）", expectedSHA[:12], actualSHA[:12])
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return os.Rename(tmpPath, destPath)
 }
 
-func verifyFileSHA256(path, expectedSHA string) error {
+func verifyFileSHA256(ctx context.Context, path, expectedSHA string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -885,7 +901,7 @@ func verifyFileSHA256(path, expectedSHA string) error {
 	defer f.Close()
 
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, downloadContextReader{ctx: ctx, source: f}); err != nil {
 		return err
 	}
 	actual := hex.EncodeToString(h.Sum(nil))
@@ -893,6 +909,19 @@ func verifyFileSHA256(path, expectedSHA string) error {
 		return fmt.Errorf("SHA-256 校验不匹配（期望 %s，实际 %s）", expectedSHA[:12], actual[:12])
 	}
 	return nil
+}
+
+// 摘要读取与网络下载使用同一取消信号，避免取消后仍遍历完整大文件。
+type downloadContextReader struct {
+	ctx    context.Context
+	source io.Reader
+}
+
+func (r downloadContextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.source.Read(p)
 }
 
 // parseContentRangeTotal 解析 "bytes 0-0/2098414" 中的文件总字节数。

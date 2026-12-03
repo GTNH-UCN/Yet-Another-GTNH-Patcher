@@ -36,7 +36,9 @@ chmod +x ./yagp-linux-amd64
 3. **确认代理状态。** 默认读取 Windows 系统代理或 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量。直连会标红；也可以按 `s` 设置 HTTP / SOCKS5 代理。状态旁显示“连接异常”时，先检查代理再更新。
 4. **选择更新任务。** 按 `1` 一键更新汉化和 Patch，`2` 单独更新汉化，`3` 单独同步 Patch。清单外文件会逐项列出，默认删除，可改为忽略；默认焦点在“继续”，按 Esc 取消。
 
-[完整使用指南](./docs/USAGE.md) 说明快捷键、目录选择、配置保存位置及常见问题。
+2.0 按专用客户端的完整清单管理 `mods/`。清单外的原包 Mod、自装 Mod，以及子目录中的资源和缓存都会进入删除选择；需要保留的内容须选择忽略。升级或降级 Mod 时，应删除旧版，避免同时加载两个版本。
+
+[完整使用指南](./docs/USAGE.md) 说明快捷键、忽略规则、备份恢复、目录选择及常见问题。
 
 ## 主要能力
 
@@ -80,5 +82,6 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o b
 - [客户端版本与补丁协议](./docs/PATCH_SPEC.md)
 - [维护者发布流程](./docs/RELEASING.md)
 - [更新日志](./CHANGELOG.md)
+- [2.0 只读评审交接](./docs/REVIEW_2.0.md)
 
 本项目基于 [MIT License](./LICENSE) 开源，是旧版 `PatchUpdater` 的重新实现。

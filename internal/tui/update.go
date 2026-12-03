@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/version"
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 const dashboardMenuCount = 6
@@ -116,6 +118,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.modPatchErr != nil {
 			m.modPatchErr = msg.modPatchErr.Error()
 			m.appendLog("err", "获取 Mod/Config 补丁失败: "+m.modPatchErr)
+		} else if msg.modPatch.Ready {
+			m.appendLog("info", fmt.Sprintf("Patch 快照：本地 %s → main %s", msg.modPatch.LocalVersion, msg.modPatch.RemoteVersion))
 		}
 		return m, nil
 	case dirDebounceMsg:
@@ -259,6 +263,9 @@ func (m *Model) restoreScreen() {
 	if m.screen == ScreenDashboard && !m.confirmedDir.Valid {
 		m.screen = ScreenGameDir
 	}
+	if m.screen == ScreenGameDir {
+		m.dirInput.Focus()
+	}
 }
 
 func (m *Model) finishFlow() tea.Cmd {
@@ -270,6 +277,10 @@ func (m *Model) finishFlow() tea.Cmd {
 		return tea.Quit
 	}
 	if m.forceRequired() {
+		m.prevScreen = ScreenDashboard
+		if !m.confirmedDir.Valid {
+			m.prevScreen = ScreenGameDir
+		}
 		m.screen = ScreenForceUpdate
 		return nil
 	}
@@ -360,9 +371,9 @@ func (m Model) updateModRemovalScreen(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "down", "tab":
 		m.removalCursor = (m.removalCursor + 1) % (count + 1)
 	case "pgup":
-		m.removalCursor = max(0, m.removalCursor-m.removalPageSize())
+		m.pageRemoval(false)
 	case "pgdown":
-		m.removalCursor = min(count, m.removalCursor+m.removalPageSize())
+		m.pageRemoval(true)
 	case "home":
 		m.removalCursor = 0
 	case "end":
@@ -389,6 +400,33 @@ func (m Model) updateModRemovalScreen(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	m.keepRemovalCursorVisible()
 	return m, nil
+}
+
+// 翻页以当前视口为起点，继续按钮的默认焦点不能使翻页跳到名单末尾。
+func (m *Model) pageRemoval(forward bool) {
+	count := len(m.removalPaths)
+	if count == 0 {
+		return
+	}
+	start := max(0, min(m.removalScroll, count-1))
+	if forward {
+		start = min(count-1, start+m.removalPageSize())
+	} else {
+		rows := m.removalAvailableRows()
+		end := start
+		for start > 0 {
+			cost := lipgloss.Height(m.removalRow(start-1, m.cardWidth()))
+			if start < end && cost > rows {
+				break
+			}
+			start--
+			rows -= cost
+			if rows <= 0 {
+				break
+			}
+		}
+	}
+	m.removalScroll, m.removalCursor = start, start
 }
 
 // 长路径按显示宽度换行，滚动范围随当前可见文件的实际行高调整。
@@ -533,7 +571,8 @@ func (m Model) acceptDirectoryResult(msg dirValidationMsg) (tea.Model, tea.Cmd) 
 	// 启动校验可能晚于版本弹窗，不能覆盖强制升级页面。
 	if m.screen == ScreenGameDir {
 		m.screen = ScreenDashboard
-	} else if m.prevScreen == ScreenGameDir {
+	}
+	if m.prevScreen == ScreenGameDir {
 		m.prevScreen = ScreenDashboard
 	}
 	m.appendLog("ok", "已确认游戏目录: "+msg.result.CleanedPath)
@@ -542,14 +581,25 @@ func (m Model) acceptDirectoryResult(msg dirValidationMsg) (tea.Model, tea.Cmd) 
 }
 func mergeDirCandidates(front, old []string) []string {
 	out := make([]string, 0, len(front)+len(old))
+	seen := make(map[string]bool)
 	for _, list := range [][]string{front, old} {
 		for _, p := range list {
-			if p != "" && !slices.Contains(out, p) {
+			key := directoryCandidateKey(p)
+			if p != "" && !seen[key] {
+				seen[key] = true
 				out = append(out, p)
 			}
 		}
 	}
 	return out
+}
+
+func directoryCandidateKey(path string) string {
+	path = filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(path)
+	}
+	return path
 }
 
 func (m Model) updateSettingsScreen(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -952,15 +1002,17 @@ func (m Model) cmdProbeProxy() tea.Cmd {
 func (m Model) cmdCheckRemotePatches() tea.Cmd {
 	pState, transRepo, modRepo, gameDir, generation := m.proxyState, m.cfg.TranslationRepo, m.cfg.ModPatchRepo, m.confirmedDir.CleanedPath, m.remoteGeneration
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
 		client := netclient.NewHTTPClient(pState, 15*time.Second)
-		tCheck, tErr := patcher.CheckTranslation(ctx, client, transRepo, gameDir)
+		transCtx, cancelTranslation := context.WithTimeout(context.Background(), 30*time.Second)
+		tCheck, tErr := patcher.CheckTranslation(transCtx, client, transRepo, gameDir)
+		cancelTranslation()
 		var tPtr *patcher.TranslationCheck
 		if tErr == nil {
 			tPtr = &tCheck
 		}
-		mCheck, mErr := patcher.CheckModPatch(ctx, client, modRepo, gameDir)
+		patchCtx, cancelPatch := context.WithTimeout(context.Background(), 30*time.Second)
+		mCheck, mErr := patcher.CheckModPatch(patchCtx, client, modRepo, gameDir)
+		cancelPatch()
 		return remotePatchCheckMsg{generation: generation, translation: tPtr, translationErr: tErr, modPatch: mCheck, modPatchErr: mErr}
 	}
 }

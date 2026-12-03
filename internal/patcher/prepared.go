@@ -83,7 +83,7 @@ func PrepareModPatch(ctx context.Context, proxyState proxy.State, threads int, c
 		if err = ctx.Err(); err != nil {
 			return nil, err
 		}
-		id, e := identify(ctx, root, file.Path)
+		id, e := identifyFromInventory(ctx, root, p.local, file.Path)
 		if e != nil {
 			return nil, e
 		}
@@ -180,13 +180,15 @@ func (p *PreparedModPatch) recheck(ctx context.Context, targets bool) error {
 		if remote {
 			continue
 		}
-		if !sameIdentity(local[name], p.local[name]) {
+		current, _ := lookupInventory(local, name)
+		previous, _ := lookupInventory(p.local, name)
+		if !sameIdentity(current, previous) {
 			return fmt.Errorf("实例已变化：忽略文件 %s 已修改", name)
 		}
 	}
 	if targets {
 		for rel, original := range p.targets {
-			current, e := identify(ctx, p.root, rel)
+			current, e := identifyFromInventory(ctx, p.root, local, rel)
 			if e != nil {
 				return e
 			}
@@ -206,6 +208,9 @@ func (p *PreparedModPatch) checkDependencies(deleted []string) error {
 	keep := map[string]bool{}
 	for _, file := range p.check.manifest.Files {
 		keep[file.Path] = true
+	}
+	for _, name := range p.ignored {
+		keep["mods/"+name] = true
 	}
 	deletedSet := map[string]bool{}
 	for _, name := range deleted {
@@ -233,6 +238,10 @@ func (p *PreparedModPatch) acceptInstalledAliases(ctx context.Context, file Patc
 	if !strings.EqualFold(installed.digest, file.SHA256) || installed.size != file.Size {
 		return fmt.Errorf("安装后校验失败: %s", file.Path)
 	}
+	installedTarget, err := p.root.root.Stat(installed.resolved)
+	if err != nil {
+		return err
+	}
 	for name, prior := range p.local {
 		if prior.resolved != installed.resolved {
 			continue
@@ -248,7 +257,7 @@ func (p *PreparedModPatch) acceptInstalledAliases(ctx context.Context, file Patc
 			if !os.SameFile(prior.info, current.info) {
 				return fmt.Errorf("安装期间链接 %s 已替换", name)
 			}
-		} else if !os.SameFile(current.info, installed.info) {
+		} else if !os.SameFile(current.info, installedTarget) {
 			return fmt.Errorf("安装期间文件别名 %s 已替换", name)
 		}
 		p.local[name] = current
@@ -285,7 +294,7 @@ func (p *PreparedModPatch) stage(ctx context.Context, temp string, progress func
 		if item.entry.Size == 0 {
 			threads = 1
 		}
-		err := netclient.DownloadURL(ctx, client, threads, item.entry.URL, item.entry.SHA256, item.path, func(report netclient.ProgressReport) {
+		err := netclient.DownloadURL(ctx, client, threads, item.entry.Size, item.entry.URL, item.entry.SHA256, item.path, func(report netclient.ProgressReport) {
 			if progress != nil {
 				fraction := 0.0
 				if report.Total > 0 {
@@ -332,7 +341,7 @@ func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, deleted, ig
 		return stats, err
 	}
 	for _, name := range deleted {
-		if err = p.root.checkWritableTarget("mods/" + name); err != nil {
+		if err = p.root.checkWritableRemoval("mods/" + name); err != nil {
 			return stats, err
 		}
 	}
@@ -485,10 +494,11 @@ func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, deleted, ig
 	if progress != nil {
 		progress(StageProgress{Stage: "verify", Description: "正在验证完整客户端文件", Percent: 0.99})
 	}
-	if !isLocalModPatchClean(ctx, p.root.path, p.check.manifest) {
-		if e := ctx.Err(); e != nil {
-			return stats, e
-		}
+	clean, err := isLocalModPatchClean(ctx, p.root.path, p.check.manifest)
+	if err != nil {
+		return stats, err
+	}
+	if !clean {
 		return stats, errors.New("同步后文件验证未通过，未保存成功状态")
 	}
 	if err = ctx.Err(); err != nil {

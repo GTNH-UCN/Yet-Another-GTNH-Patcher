@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,31 +87,23 @@ func CheckModPatch(ctx context.Context, client *http.Client, repo, gameDir strin
 			result.LocalVersion, result.LocalUpdated = state.ModPatchVersion, state.ModPatchUpdatedAt
 		}
 	}
-	var commit struct {
-		SHA string `json:"sha"`
-	}
-	body, err := readPatchJSON(ctx, client, "https://api.github.com/repos/"+repo+"/commits/main", 2<<20)
-	if err == nil {
-		err = json.Unmarshal(body, &commit)
-	}
+	revision, err := resolveMainRevision(ctx, client, repo)
 	if err != nil {
 		return result, fmt.Errorf("查询补丁 main 提交失败: %w", err)
 	}
-	if !isHexDigest(commit.SHA, 20) {
-		return result, errors.New("补丁 main 提交标识无效")
+	result.RemoteVersion = revision
+	body, err := readPatchMetadata(ctx, client, patchRawURL(repo, revision, "manifest.json"), "application/vnd.github+json", 4<<20)
+	if err != nil {
+		return result, fmt.Errorf("读取 main 清单失败: %w", err)
 	}
-	result.RemoteVersion = commit.SHA
-	body, err = readPatchJSON(ctx, client, patchRawURL(repo, commit.SHA, "manifest.json"), 4<<20)
 	var manifest PatchManifest
+	decoder := json.NewDecoder(strings.NewReader(string(body)))
+	decoder.DisallowUnknownFields()
+	err = decoder.Decode(&manifest)
 	if err == nil {
-		decoder := json.NewDecoder(strings.NewReader(string(body)))
-		decoder.DisallowUnknownFields()
-		err = decoder.Decode(&manifest)
-		if err == nil {
-			var extra any
-			if tail := decoder.Decode(&extra); tail != io.EOF {
-				err = errors.New("清单包含多余 JSON 内容")
-			}
+		var extra any
+		if tail := decoder.Decode(&extra); tail != io.EOF {
+			err = errors.New("清单包含多余 JSON 内容")
 		}
 	}
 	if err == nil {
@@ -120,10 +114,18 @@ func CheckModPatch(ctx context.Context, client *http.Client, repo, gameDir strin
 		return result, errors.New(result.StatusNote)
 	}
 	for i := range manifest.Files {
-		manifest.Files[i].URL = patchRawURL(repo, commit.SHA, manifest.Files[i].Path)
+		manifest.Files[i].URL = patchRawURL(repo, revision, manifest.Files[i].Path)
 	}
 	result.manifest, result.Ready = &manifest, true
-	result.UpToDate = result.LocalVersion == commit.SHA && isLocalModPatchClean(ctx, gameDir, &manifest)
+	if result.LocalVersion == revision {
+		result.UpToDate, err = isLocalModPatchClean(ctx, gameDir, &manifest)
+		if err != nil {
+			return result, fmt.Errorf("检查本地补丁内容失败: %w", err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
 	result.StatusNote = fmt.Sprintf("main 完整清单就绪（%d 个文件，仅下载变化项）", len(manifest.Files))
 	return result, nil
 }
@@ -133,20 +135,119 @@ func patchRawURL(repo, revision, rel string) string {
 	return u.String()
 }
 
-func readPatchJSON(ctx context.Context, client *http.Client, target string, limit int64) ([]byte, error) {
+type patchHTTPStatusError struct {
+	status int
+}
+
+func (e *patchHTTPStatusError) Error() string {
+	return fmt.Sprintf("读取补丁元数据返回 HTTP %d", e.status)
+}
+
+// resolveMainRevision 只在 REST 配额受限时改用 Git 引用公告；两条路径均固定 main 提交。
+func resolveMainRevision(ctx context.Context, client *http.Client, repo string) (string, error) {
+	body, err := readPatchMetadata(ctx, client, "https://api.github.com/repos/"+repo+"/commits/main", "application/vnd.github+json", 2<<20)
+	var status *patchHTTPStatusError
+	if errors.As(err, &status) && (status.status == http.StatusForbidden || status.status == http.StatusTooManyRequests) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		advertisement, fallbackErr := readPatchMetadata(ctx, client, "https://github.com/"+repo+".git/info/refs?service=git-upload-pack", "application/x-git-upload-pack-advertisement", 2<<20)
+		if fallbackErr == nil {
+			var revision string
+			revision, fallbackErr = mainFromGitAdvertisement(advertisement)
+			if fallbackErr == nil {
+				return revision, nil
+			}
+		}
+		return "", errors.Join(err, fmt.Errorf("读取 Git main 引用失败: %w", fallbackErr))
+	}
+	if err != nil {
+		return "", err
+	}
+	var commit struct {
+		SHA string `json:"sha"`
+	}
+	if err := json.Unmarshal(body, &commit); err != nil {
+		return "", err
+	}
+	if !isHexDigest(commit.SHA, 20) {
+		return "", errors.New("补丁 main 提交标识无效")
+	}
+	return commit.SHA, nil
+}
+
+// mainFromGitAdvertisement 解析 Git smart HTTP v0 的 pkt-line，不以 HEAD 猜测 main。
+func mainFromGitAdvertisement(body []byte) (string, error) {
+	packet := func() ([]byte, error) {
+		if len(body) < 4 {
+			return nil, errors.New("Git 引用公告被截断")
+		}
+		length, err := strconv.ParseUint(string(body[:4]), 16, 16)
+		if err != nil || length > uint64(len(body)) || (length > 0 && length < 4) {
+			return nil, errors.New("Git 引用公告包含无效 pkt-line 长度")
+		}
+		if length == 0 {
+			body = body[4:]
+			return nil, nil
+		}
+		line := body[4:length]
+		body = body[length:]
+		return line, nil
+	}
+	header, err := packet()
+	if err != nil {
+		return "", err
+	}
+	if string(header) != "# service=git-upload-pack\n" {
+		return "", errors.New("Git 引用公告服务标识无效")
+	}
+	separator, err := packet()
+	if err != nil || separator != nil {
+		return "", errors.New("Git 引用公告缺少服务分隔符")
+	}
+	revision := ""
+	for {
+		line, err := packet()
+		if err != nil {
+			return "", err
+		}
+		if line == nil {
+			if len(body) != 0 || revision == "" {
+				return "", errors.New("Git 引用公告缺少唯一 main 引用或含尾随内容")
+			}
+			return revision, nil
+		}
+		if strings.HasPrefix(string(line), "ERR ") {
+			return "", fmt.Errorf("Git 引用查询失败: %s", strings.TrimSpace(string(line)))
+		}
+		ref, _, _ := strings.Cut(string(line), "\x00")
+		fields := strings.Fields(ref)
+		if len(fields) != 2 || !isHexDigest(fields[0], 20) {
+			return "", errors.New("Git 引用公告包含无效引用")
+		}
+		if fields[1] == "refs/heads/main" {
+			if revision != "" {
+				return "", errors.New("Git 引用公告包含重复 main 引用")
+			}
+			revision = fields[0]
+		}
+	}
+}
+
+func readPatchMetadata(ctx context.Context, client *http.Client, target, accept string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "Yet-Another-GTNH-Patcher/"+version.Version)
-	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Accept", accept)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("读取补丁元数据返回 HTTP %d", resp.StatusCode)
+		return nil, &patchHTTPStatusError{status: resp.StatusCode}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -158,46 +259,69 @@ func readPatchJSON(ctx context.Context, client *http.Client, target string, limi
 	return body, nil
 }
 
-func isLocalModPatchClean(ctx context.Context, gameDir string, manifest *PatchManifest) bool {
+func isLocalModPatchClean(ctx context.Context, gameDir string, manifest *PatchManifest) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if gameDir == "" {
-		return false
+		return false, nil
 	}
 	root, err := openInstanceRoot(gameDir)
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer root.root.Close()
 	root.modPatch = true
 	ignored, _, err := readIgnore(ctx, root)
 	if err != nil {
-		return false
+		return false, err
 	}
 	local, err := scanMods(ctx, root)
 	if err != nil {
-		return false
+		return false, err
 	}
 	if len(removalCandidates(local, manifest, ignored)) != 0 {
-		return false
+		return false, nil
 	}
 	for _, file := range manifest.Files {
-		digest, err := root.digest(ctx, file.Path)
-		if err != nil || !strings.EqualFold(digest, file.SHA256) {
-			return false
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
-
-		info, err := root.stat(file.Path)
-		if err != nil || info.Size() != file.Size {
-			return false
+		var id fileIdentity
+		found := false
+		if name, ok := modRelativePath(file.Path); ok {
+			id, found = lookupInventory(local, name)
+		}
+		if !found {
+			id, err = identify(ctx, root, file.Path)
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+		}
+		if id.info == nil || !strings.EqualFold(id.digest, file.SHA256) || id.size != file.Size {
+			return false, nil
 		}
 	}
 	for _, dir := range manifest.Directories {
-		if ctx.Err() != nil {
-			return false
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		info, err := root.stat(dir)
-		if err != nil || !info.IsDir() {
-			return false
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !info.IsDir() {
+			return false, nil
 		}
 	}
-	return true
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return true, nil
 }

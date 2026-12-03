@@ -178,15 +178,46 @@ func (r *instanceRoot) writeStream(ctx context.Context, rel string, source io.Re
 }
 
 func (r *instanceRoot) remove(rel string) error {
-	// 验证最终链接的目标边界，但删除的是链接本身，不能误删其内部目标。
-	if _, err := r.resolve(rel); err != nil {
-		return err
-	}
-	resolved, err := gamedir.ResolveTarget(r.path, filepath.FromSlash(rel), false)
+	resolved, err := r.removalTarget(rel)
 	if err != nil {
 		return err
 	}
 	return r.root.Remove(resolved)
+}
+
+// removalTarget 保护实际被删除的目录项；文件链接仍只删除链接自身。
+func (r *instanceRoot) removalTarget(rel string) (string, error) {
+	// 验证最终链接的目标边界，但删除的是链接本身，不能误删其内部目标。
+	if _, err := payloadTarget(r, rel); err != nil {
+		return "", err
+	}
+	resolved, err := gamedir.ResolveTarget(r.path, filepath.FromSlash(rel), false)
+	if err != nil {
+		return "", err
+	}
+	top := strings.ToLower(strings.SplitN(filepath.ToSlash(resolved), "/", 2)[0])
+	if _, payload := patchRoots[top]; payload && top != "mods" {
+		return "", fmt.Errorf("拒绝通过目录链接清理其他资源目录: %s → %s", rel, resolved)
+	}
+	if err := rejectManagementPath(resolved); err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+func (r *instanceRoot) checkWritableRemoval(rel string) error {
+	entry, err := r.removalTarget(rel)
+	if err != nil {
+		return err
+	}
+	info, err := r.root.Lstat(entry)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	return r.checkWritableTarget(rel)
 }
 
 // removalEntries 记录将被移除的目录项；不能跟随最后一层链接，否则会把删链接误作删目标。
@@ -194,7 +225,7 @@ func (r *instanceRoot) removalEntries(names []string) (map[string]string, error)
 	entries := make(map[string]string, len(names))
 	for _, name := range names {
 		rel := "mods/" + name
-		resolved, err := gamedir.ResolveTarget(r.path, filepath.FromSlash(rel), false)
+		resolved, err := r.removalTarget(rel)
 		if err != nil {
 			return nil, err
 		}
@@ -230,6 +261,19 @@ func (r *instanceRoot) checkRemovalDependency(rel string, removals map[string]st
 		if removed, exists := removals[key]; exists {
 			return fmt.Errorf("保留文件 %s 依赖待删除文件 %s，请先调整实例内链接", rel, removed)
 		}
+		// Linux 也可能使用不区分大小写的卷；不能仅按操作系统推断目录项。
+		for removedKey, removed := range removals {
+			if !strings.EqualFold(current, removedKey) {
+				continue
+			}
+			same, e := r.sameDirectoryEntry(current, removedKey)
+			if e != nil {
+				return e
+			}
+			if same {
+				return fmt.Errorf("保留文件 %s 与待删除文件 %s 存在大小写别名，请统一路径名称", rel, removed)
+			}
+		}
 		if visited[key] {
 			return fmt.Errorf("文件 %s 的链接链在检查期间形成循环", rel)
 		}
@@ -248,22 +292,72 @@ func (r *instanceRoot) checkRemovalDependency(rel string, removals map[string]st
 		if err != nil {
 			return err
 		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(r.path, filepath.Dir(current), target)
-		}
-		// 先规整父目录的链接及 Windows 短路径别名；保留最终链接项，才能识别删除依赖。
-		parent, err := filepath.EvalSymlinks(filepath.Dir(target))
-		if err != nil {
-			return err
-		}
-		target = filepath.Join(parent, filepath.Base(target))
-		relative, err := filepath.Rel(r.path, target)
-		if err != nil {
-			return err
-		}
-		current, err = gamedir.ResolveTarget(r.path, relative, false)
+		current, err = r.linkTargetEntry(current, target)
 		if err != nil {
 			return err
 		}
 	}
+}
+
+// linkTargetEntry 先按实际链接语义解析父路径，保留最终链接项以遍历完整依赖链。
+func (r *instanceRoot) linkTargetEntry(entry, target string) (string, error) {
+	if !filepath.IsAbs(target) {
+		// Join/Dir 会提前折叠“目录链接/..”，因此这里必须保留 readlink 原文。
+		target = filepath.Join(r.path, filepath.Dir(entry)) + string(filepath.Separator) + target
+	}
+	parent, name := filepath.Split(target)
+	parent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(r.path, filepath.Join(parent, name))
+	if err != nil {
+		return "", err
+	}
+	return gamedir.ResolveTarget(r.path, rel, false)
+}
+
+// sameDirectoryEntry 区分大小写别名与真实的两个硬链接目录项，不探测或改写文件系统。
+func (r *instanceRoot) sameDirectoryEntry(left, right string) (bool, error) {
+	left, right = filepath.Clean(left), filepath.Clean(right)
+	leftInfo, err := r.root.Lstat(left)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	rightInfo, err := r.root.Lstat(right)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil || !os.SameFile(leftInfo, rightInfo) {
+		return false, err
+	}
+	lParent, err := r.root.Stat(filepath.Dir(left))
+	if err != nil {
+		return false, err
+	}
+	rParent, err := r.root.Stat(filepath.Dir(right))
+	if err != nil || !os.SameFile(lParent, rParent) {
+		return false, err
+	}
+	lName, rName := filepath.Base(left), filepath.Base(right)
+	if lName == rName {
+		return true, nil
+	}
+	dir, err := r.root.Open(filepath.Dir(left))
+	if err != nil {
+		return false, err
+	}
+	names, readErr := dir.Readdirnames(-1)
+	if err = errors.Join(readErr, dir.Close()); err != nil {
+		return false, err
+	}
+	var hasLeft, hasRight bool
+	for _, name := range names {
+		hasLeft = hasLeft || name == lName
+		hasRight = hasRight || name == rName
+	}
+	return !(hasLeft && hasRight), nil
 }

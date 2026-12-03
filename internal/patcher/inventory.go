@@ -29,7 +29,11 @@ func identify(ctx context.Context, root *instanceRoot, rel string) (fileIdentity
 	if err != nil {
 		return fileIdentity{}, err
 	}
-	entry, err := root.root.Lstat(filepath.FromSlash(rel))
+	entryPath, err := gamedir.ResolveTarget(root.path, filepath.FromSlash(rel), false)
+	if err != nil {
+		return fileIdentity{}, err
+	}
+	entry, err := root.root.Lstat(entryPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return fileIdentity{}, nil
 	}
@@ -49,7 +53,7 @@ func identify(ctx context.Context, root *instanceRoot, rel string) (fileIdentity
 	}
 	id := fileIdentity{info: entry, size: target.Size(), digest: digest, resolved: resolved}
 	if entry.Mode()&os.ModeSymlink != 0 {
-		id.link, err = root.root.Readlink(filepath.FromSlash(rel))
+		id.link, err = root.root.Readlink(entryPath)
 	}
 	return id, err
 }
@@ -63,6 +67,9 @@ func sameIdentity(left, right fileIdentity) bool {
 
 // payloadTarget 防止实例内链接把补丁操作引到备份或本地管理文件。
 func payloadTarget(root *instanceRoot, rel string) (string, error) {
+	if err := rejectManagementPath(rel); err != nil {
+		return "", err
+	}
 	resolved, err := root.resolve(rel)
 	if err != nil {
 		return "", err
@@ -71,12 +78,43 @@ func payloadTarget(root *instanceRoot, rel string) (string, error) {
 	if portable == "." || portable == "" {
 		return "", fmt.Errorf("补丁路径不能指向实例根目录: %s", rel)
 	}
-	for _, part := range strings.Split(portable, "/") {
-		if strings.EqualFold(part, ".yagp-backups") || strings.EqualFold(part, StateFileName) || strings.EqualFold(part, ".yagcignore") {
-			return "", fmt.Errorf("补丁路径指向本地管理文件或备份: %s", rel)
-		}
+	if err := rejectManagementPath(portable); err != nil {
+		return "", err
 	}
 	return resolved, nil
+}
+
+// rejectManagementPath 同时用于清单和汉化，管理数据不能成为远端资源。
+func rejectManagementPath(rel string) error {
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		if strings.EqualFold(part, ".yagp-backups") || strings.EqualFold(part, StateFileName) || strings.EqualFold(part, ".yagcignore") {
+			return fmt.Errorf("补丁路径指向本地管理文件或备份: %s", rel)
+		}
+	}
+	return nil
+}
+
+// lookupInventory 只在本次扫描中复用身份，保留真实目录项的原始拼写。
+func lookupInventory(local map[string]fileIdentity, name string) (fileIdentity, bool) {
+	if id, ok := local[name]; ok {
+		return id, true
+	}
+	key := instancePathKey(name)
+	for actual, id := range local {
+		if instancePathKey(actual) == key {
+			return id, true
+		}
+	}
+	return fileIdentity{}, false
+}
+
+func identifyFromInventory(ctx context.Context, root *instanceRoot, local map[string]fileIdentity, rel string) (fileIdentity, error) {
+	if name, ok := modRelativePath(rel); ok {
+		if id, exists := lookupInventory(local, name); exists {
+			return id, nil
+		}
+	}
+	return identify(ctx, root, rel)
 }
 
 // scanMods 跟随实例内目录链接，但拒绝循环和同一目录的重复入口。
@@ -119,6 +157,20 @@ func scanMods(ctx context.Context, root *instanceRoot) (map[string]fileIdentity,
 			}
 			child := rel + "/" + entry.Name()
 			if strings.EqualFold(child, IgnorePath) {
+				if child != IgnorePath {
+					canonical, e := gamedir.ResolveTarget(root.path, filepath.FromSlash(IgnorePath), false)
+					if e != nil {
+						return e
+					}
+					actual := filepath.Join(resolved, entry.Name())
+					same, e := root.sameDirectoryEntry(actual, canonical)
+					if e != nil {
+						return e
+					}
+					if !same {
+						return fmt.Errorf("忽略文件大小写不一致或存在多个目录项，请统一为 %s: %s", IgnorePath, child)
+					}
+				}
 				continue
 			}
 			if err := validatePortablePath(child); err != nil {
@@ -257,6 +309,18 @@ func (p *PreparedModPatch) orderDeletions(names []string) ([]string, error) {
 			if dependency, ok := byEntry[key]; ok && dependency != name {
 				dependencies[dependency] = true
 			}
+			for other, dependency := range byEntry {
+				if other == key || !strings.EqualFold(entry, other) {
+					continue
+				}
+				same, e := p.root.sameDirectoryEntry(entry, other)
+				if e != nil {
+					return nil, e
+				}
+				if same {
+					return nil, fmt.Errorf("待删除链接 %s 与 %s 存在大小写别名，请统一路径名称", name, dependency)
+				}
+			}
 			info, err := p.root.root.Lstat(entry)
 			if err != nil {
 				return nil, err
@@ -268,14 +332,10 @@ func (p *PreparedModPatch) orderDeletions(names []string) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(p.root.path, filepath.Dir(entry), target)
-			}
-			relative, err := filepath.Rel(p.root.path, target)
+			current, err = p.root.linkTargetEntry(entry, target)
 			if err != nil {
 				return nil, err
 			}
-			current = relative
 		}
 		for dependency := range dependencies {
 			next[name] = append(next[name], dependency)

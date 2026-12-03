@@ -172,7 +172,7 @@ func NewModel(cfg config.Config, cfgPath string) Model {
 	if pState.UsingProxy {
 		m.appendLog("info", fmt.Sprintf("已启用代理: %s (%s)", pState.DisplayAddr(), pState.Source))
 	} else {
-		m.appendLog("warn", "当前未使用代理（直连模式），若连接 GitHub 失败请开启系统代理或按 [s] 设置代理")
+		m.appendLog("warn", "当前未使用代理（直连模式），可开启系统代理，或确认目录后在主界面按 [s] 设置")
 	}
 
 	m.appendLog("info", "正在检查游戏目录，可输入实际实例路径")
@@ -199,19 +199,5 @@ func (m *Model) appendLog(level, msg string) {
 
 func buildDirCandidates(recent []string) []string {
 	nearby := gamedir.DiscoverNearby(recent...)
-	seen := make(map[string]struct{})
-	var out []string
-	for _, list := range [][]string{recent, nearby} {
-		for _, p := range list {
-			if p == "" {
-				continue
-			}
-			if _, ok := seen[p]; ok {
-				continue
-			}
-			seen[p] = struct{}{}
-			out = append(out, p)
-		}
-	}
-	return out
+	return mergeDirCandidates(recent, nearby)
 }

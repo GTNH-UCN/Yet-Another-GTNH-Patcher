@@ -79,6 +79,18 @@ func InstallTranslation(
 	if err = ctx.Err(); err != nil {
 		return SyncStats{}, err
 	}
+	root, err := openInstanceRoot(gameDir)
+	if err != nil {
+		return SyncStats{}, err
+	}
+	err = root.checkWritableTarget(StateFileName)
+	closeErr := root.root.Close()
+	if err != nil {
+		return SyncStats{}, fmt.Errorf("汉化状态不可写: %w", err)
+	}
+	if closeErr != nil {
+		return SyncStats{}, closeErr
+	}
 	tmpDir, err := os.MkdirTemp("", "yagp-translation-*")
 	if err != nil {
 		return SyncStats{}, fmt.Errorf("创建临时下载目录失败: %w", err)

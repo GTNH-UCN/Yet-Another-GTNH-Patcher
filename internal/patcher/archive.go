@@ -135,6 +135,10 @@ func readArchiveEntries(archivePath string) ([]archiveEntry, io.Closer, error) {
 			return nil, nil, err
 		}
 		entries[i].relPath = normalizeArchivePath(raw)
+		if err := rejectManagementPath(entries[i].relPath); err != nil {
+			closer.Close()
+			return nil, nil, err
+		}
 	}
 	return entries, closer, nil
 }
@@ -148,6 +152,9 @@ func prepareArchiveEntries(entries []archiveEntry, opts ExtractOptions) ([]archi
 			continue
 		}
 		if err := validatePortablePath(e.relPath); err != nil {
+			return nil, err
+		}
+		if err := rejectManagementPath(e.relPath); err != nil {
 			return nil, err
 		}
 		e.skipped = opts.ExcludeRootDocs && !e.isDir && isExcludedRootDoc(e.relPath)
@@ -168,7 +175,7 @@ func preflightArchiveTargets(ctx context.Context, root *instanceRoot, entries []
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		resolved, err := root.resolve(e.relPath)
+		resolved, err := payloadTarget(root, e.relPath)
 		if err != nil {
 			return fmt.Errorf("检查路径 %s 失败: %w", e.relPath, err)
 		}
@@ -242,11 +249,16 @@ func applyPreparedArchiveEntries(ctx context.Context, root *instanceRoot, entrie
 			return stats, err
 		}
 		rel := e.relPath
+		if !e.skipped {
+			if _, err := payloadTarget(root, rel); err != nil {
+				return stats, err
+			}
+		}
 		if e.isDir {
 			if e.skipped {
 				continue
 			}
-			resolved, err := root.resolve(rel)
+			resolved, err := payloadTarget(root, rel)
 			if err != nil {
 				return stats, err
 			}

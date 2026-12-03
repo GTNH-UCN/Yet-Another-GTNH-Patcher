@@ -70,7 +70,13 @@ func (m Model) renderMainContent() string {
 }
 
 func (m Model) renderDirectBanner(width int) string {
-	return m.styles.DirectBanner.Width(width - 2).Render(ansi.Truncate("! 当前处于直连模式（未使用代理） · 连接失败时请按 [s] 设置代理", max(1, width-4), "…"))
+	hint := "连接失败时请按 [s] 设置代理"
+	if m.screen == ScreenGameDir {
+		hint = "确认游戏目录后，可在主界面设置代理"
+	} else if m.screen == ScreenSettings {
+		hint = "可在本页选择代理模式"
+	}
+	return m.styles.DirectBanner.Width(width - 2).Render(ansi.Truncate("! 当前处于直连模式（未使用代理） · "+hint, max(1, width-4), "…"))
 }
 
 // 根据实际顶栏与页脚高度分配卡片空间，详情和日志各自在剩余空间内收缩。
@@ -425,12 +431,17 @@ func (m Model) removalRow(index, width int) string {
 	return ansi.Wrap(cursor+choices+"  "+m.removalPaths[index], max(1, width-6), "")
 }
 
-func (m Model) removalPageSize() int {
+func (m Model) removalAvailableRows() int {
 	width := m.cardWidth()
 	intro := m.removalIntro(width)
 	// 汇总和继续按钮始终保留，文件名完整换行而非截断。
 	fixed := append(intro, "删除 0 · 忽略 0 · 显示 0–0 / 0", "▸ 继续")
-	rows := m.availableBodyHeight() - lipgloss.Height(m.styles.CardWarning.Width(width-2).Render(strings.Join(fixed, "\n")))
+	return m.availableBodyHeight() - lipgloss.Height(m.styles.CardWarning.Width(width-2).Render(strings.Join(fixed, "\n")))
+}
+
+func (m Model) removalPageSize() int {
+	width := m.cardWidth()
+	rows := m.removalAvailableRows()
 	start := max(0, min(m.removalScroll, max(0, len(m.removalPaths)-1)))
 	count := 0
 	for i := start; i < len(m.removalPaths); i++ {
@@ -683,7 +694,7 @@ func (m Model) formatModPatchStatus() (string, string) {
 		return m.styles.Muted.Render(m.spinner.View() + " 查询中"), "正在查询远端补丁清单..."
 	}
 	c := m.modPatchCheck
-	if c.Mode == "manifest" && !c.Ready {
+	if c.Mode == "manifest" && !c.Ready && c.StatusNote != "" {
 		return m.styles.ErrorText.Render("清单不可用"), c.StatusNote
 	}
 	if m.modPatchErr != "" {
@@ -698,13 +709,20 @@ func (m Model) formatModPatchStatus() (string, string) {
 	}
 	localStr := "尚未同步"
 	if c.LocalVersion != "" {
-		localStr = c.LocalVersion
+		localStr = shortRevision(c.LocalVersion)
 	}
-	desc := fmt.Sprintf("%s  |  本地: %s → 远端: %s", c.StatusNote, localStr, c.RemoteVersion)
+	desc := fmt.Sprintf("本地: %s → 远端: %s  |  %s", localStr, shortRevision(c.RemoteVersion), c.StatusNote)
 	if c.UpToDate {
 		return m.styles.BadgeOK.Render("✓ 已同步"), desc
 	}
 	return m.styles.BadgeUpdate.Render("↑ 待增量同步"), desc
+}
+
+func shortRevision(revision string) string {
+	if len(revision) == 40 {
+		return revision[:12]
+	}
+	return revision
 }
 
 func formatBytes(b int64) string {

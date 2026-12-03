@@ -41,6 +41,22 @@ func TestResolveTargetLinksAndMissingChildren(t *testing.T) {
 	}
 }
 
+func TestResolveTargetRejectsFileAsParent(t *testing.T) {
+	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "config"), []byte("file"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, follow := range []bool{false, true} {
+		if _, err := ResolveTarget(root, "config/sub/a.cfg", follow); err == nil {
+			t.Fatal("普通文件不能作为安装父目录")
+		}
+	}
+}
+
 func TestIndependentGTNHLayoutLabel(t *testing.T) {
 	root := t.TempDir()
 	mustMkdirAll(t, filepath.Join(root, "config", "GregTech"))
