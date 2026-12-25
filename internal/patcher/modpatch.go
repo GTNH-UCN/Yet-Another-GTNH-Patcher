@@ -2,7 +2,7 @@ package patcher
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -38,9 +38,7 @@ func (f *PatchManifestFile) UnmarshalJSON(data []byte) error {
 		SHA256 string `json:"sha256"`
 		Size   *int64 `json:"size"`
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(data)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&wire); err != nil {
+	if err := json.Unmarshal(data, &wire, json.RejectUnknownMembers(true)); err != nil {
 		return err
 	}
 	if wire.Size == nil {
@@ -97,15 +95,8 @@ func CheckModPatch(ctx context.Context, client *http.Client, repo, gameDir strin
 		return result, fmt.Errorf("读取 main 清单失败: %w", err)
 	}
 	var manifest PatchManifest
-	decoder := json.NewDecoder(strings.NewReader(string(body)))
-	decoder.DisallowUnknownFields()
-	err = decoder.Decode(&manifest)
-	if err == nil {
-		var extra any
-		if tail := decoder.Decode(&extra); tail != io.EOF {
-			err = errors.New("清单包含多余 JSON 内容")
-		}
-	}
+	// 不能用后一个 files 覆盖前一个，否则被丢弃的清单项会成为删除候选。
+	err = json.Unmarshal(body, &manifest, json.RejectUnknownMembers(true))
 	if err == nil {
 		err = validateManifest(&manifest)
 	}
@@ -271,7 +262,16 @@ func isLocalModPatchClean(ctx context.Context, gameDir string, manifest *PatchMa
 		return false, err
 	}
 	defer root.root.Close()
-	root.modPatch = true
+	return root.verifyManifest(ctx, manifest)
+}
+
+func (root *instanceRoot) verifyManifest(ctx context.Context, manifest *PatchManifest) (bool, error) {
+	if err := root.checkLayout(); err != nil {
+		return false, err
+	}
+	if err := root.validateTargets(ctx, manifest); err != nil {
+		return false, err
+	}
 	ignored, _, err := readIgnore(ctx, root)
 	if err != nil {
 		return false, err

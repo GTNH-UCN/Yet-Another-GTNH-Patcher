@@ -121,7 +121,15 @@ func (m Model) renderNarrowWindow() string {
 	case ScreenForceUpdate:
 		lines = append(lines, "需要升级客户端", "o 下载 · r 重试 · q 退出")
 	case ScreenUpdateModal:
-		lines = append(lines, "客户端版本信息", "o 下载 · Esc 返回")
+		lines = append(lines, "客户端版本信息")
+		if note := m.versionNotice(); note != "" {
+			lines = append(lines, note)
+		}
+		if m.hasDownloadPage() {
+			lines = append(lines, "o 下载 · Esc 返回")
+		} else {
+			lines = append(lines, "Esc 返回")
+		}
 	default:
 		lines = append(lines, "目标实例", m.confirmedDir.CleanedPath)
 		if m.busy {
@@ -155,6 +163,8 @@ func (m Model) renderHeader(width int) string {
 	}
 	if m.updateLoading {
 		leftParts = append(leftParts, m.styles.Muted.Render(m.spinner.View()+" 检查更新"))
+	} else if m.updateErr != "" {
+		leftParts = append(leftParts, m.styles.WarnText.Render("版本检查失败"))
 	} else if m.updateResult != nil && m.updateResult.Level != version.UpdateNone {
 		leftParts = append(leftParts, m.styles.UpdatePill.Render("↑ 新版 v"+m.updateResult.Manifest.LatestVersion))
 	}
@@ -512,21 +522,29 @@ func (m Model) renderForceUpdate(width int) string {
 	return card
 }
 
+func (m Model) versionNotice() string {
+	if m.updateErr != "" {
+		return "未能确认最新版本，检查失败。请返回主界面按 r 重试"
+	}
+	if m.updateResult != nil && m.updateResult.Unpublished {
+		return "未能确认最新版本，远端尚未发布版本清单"
+	}
+	return ""
+}
+
 func (m Model) renderUpdateModal(width int) string {
 	res := m.updateResult
 	var lines []string
-	if res == nil {
+	if note := m.versionNotice(); note != "" {
+		lines = append(lines, m.styles.WarnText.Render(note))
+	} else if res == nil {
 		lines = append(lines, "暂无版本信息")
 	} else if res.Level == version.UpdateNone {
 		lines = append(lines, m.styles.SuccessText.Bold(true).Render("✓ 当前客户端已是最新版本 (v"+version.Version+")"))
-		if res.Unpublished {
-			lines = append(lines, m.styles.Muted.Render("说明：远端仓库尚未推送首个 version.json，待发布后自动接入在线版本控制。"))
-		} else {
-			lines = append(lines, m.styles.Label.Render(fmt.Sprintf(
-				"远端最新: v%s  |  提示升级阈值: v%s  |  强制升级阈值: v%s",
-				res.Manifest.LatestVersion, res.Manifest.PromptVersion, res.Manifest.ForceVersion,
-			)))
-		}
+		lines = append(lines, m.styles.Label.Render(fmt.Sprintf(
+			"远端最新: v%s  |  提示升级阈值: v%s  |  强制升级阈值: v%s",
+			res.Manifest.LatestVersion, res.Manifest.PromptVersion, res.Manifest.ForceVersion,
+		)))
 	} else {
 		lines = append(lines, m.styles.WarnText.Bold(true).Render("↑ 发现新版本 Yet-Another-GTNH-Patcher v"+res.Manifest.LatestVersion))
 		lines = append(lines, fmt.Sprintf(
@@ -545,7 +563,11 @@ func (m Model) renderUpdateModal(width int) string {
 		lines = append(lines, m.styles.Label.Render("发布页面: ")+m.styles.Value.Render(truncateMiddle(res.Manifest.ReleaseURL, width-16)))
 	}
 	lines = append(lines, "")
-	lines = append(lines, m.styles.Muted.Render("o 打开下载页面 · Enter/Esc 继续使用"))
+	hint := "Enter/Esc 继续使用"
+	if m.hasDownloadPage() {
+		hint = "o 打开下载页面 · " + hint
+	}
+	lines = append(lines, m.styles.Muted.Render(hint))
 	card := m.styles.CardWarning.Width(width - 2).Render(strings.Join(lines, "\n"))
 	if lipgloss.Height(card) > m.availableBodyHeight() {
 		return m.renderCompactUpdate(width, false)
@@ -559,7 +581,9 @@ func (m Model) renderCompactUpdate(width int, force bool) string {
 		title = "▲ 需要强制升级客户端版本"
 	}
 	lines := []string{m.styles.SectionTitle.Render(title)}
-	if res := m.updateResult; res != nil {
+	if note := m.versionNotice(); note != "" && !force {
+		lines = append(lines, truncateEnd(note, width-8))
+	} else if res := m.updateResult; res != nil {
 		lines = append(lines, truncateEnd(fmt.Sprintf("当前 v%s · 最新 v%s", version.Version, res.Manifest.LatestVersion), width-8))
 		if force {
 			lines = append(lines, truncateEnd("最低兼容版本 v"+res.Manifest.ForceVersion+"，请升级后继续。", width-8))
@@ -572,7 +596,9 @@ func (m Model) renderCompactUpdate(width int, force bool) string {
 			}
 			lines = append(lines, truncateEnd("• "+strings.ReplaceAll(item, "\n", " "), width-8))
 		}
-		lines = append(lines, "完整说明和下载：按 o 打开发布页面", truncateMiddle(res.Manifest.ReleaseURL, width-8))
+		if m.hasDownloadPage() {
+			lines = append(lines, "完整说明和下载：按 o 打开发布页面", truncateMiddle(res.Manifest.ReleaseURL, width-8))
+		}
 	}
 	style := m.styles.CardWarning
 	if force {
@@ -623,7 +649,10 @@ func (m Model) renderFooter() string {
 	case ScreenForceUpdate:
 		pairs = [][2]string{{"Enter/o", "下载"}, {"r", "重试"}, {"l", "日志"}, {"q", "退出"}}
 	case ScreenUpdateModal:
-		pairs = [][2]string{{"o", "下载"}, {"Enter/Esc", "继续使用"}}
+		if m.hasDownloadPage() {
+			pairs = append(pairs, [2]string{"o", "下载"})
+		}
+		pairs = append(pairs, [2]string{"Enter/Esc", "继续使用"})
 	case ScreenModRemoval:
 		pairs = [][2]string{{"↑/↓", "选择项"}, {"←/→/空格", "删除/忽略"}, {"PgUp/PgDn", "翻页"}, {"End", "继续按钮"}, {"Enter", "确认"}, {"Esc", "取消"}}
 	default:
@@ -666,6 +695,9 @@ func (m Model) renderFullLogs() string {
 func (m Model) formatTranslationStatus() (string, string) {
 	if m.checkingRemote {
 		return m.styles.Muted.Render(m.spinner.View() + " 查询中"), "正在从 GitHub 查询 Translation-of-GTNH 最新发布..."
+	}
+	if m.transCheck != nil && m.transCheck.Incomplete {
+		return m.styles.ErrorText.Render("上次汉化未完成"), "请先按 2 重新安装汉化，再启动游戏"
 	}
 	if m.transErr != "" {
 		return m.styles.ErrorText.Render("查询失败"), m.transErr

@@ -21,7 +21,7 @@ type doctorTransport func(*http.Request) (*http.Response, error)
 func (f doctorTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestDoctorSeparatesLocalAndRemoteDiagnostics(t *testing.T) {
-	for _, local := range []string{"invalid directory", "broken state", "disabled patch"} {
+	for _, local := range []string{"invalid directory", "broken state", "disabled patch", "interrupted translation"} {
 		t.Run(local, func(t *testing.T) {
 			cfg := config.Default()
 			cfg.GameDir = t.TempDir()
@@ -36,7 +36,11 @@ func TestDoctorSeparatesLocalAndRemoteDiagnostics(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if err := os.WriteFile(filepath.Join(cfg.GameDir, patcher.StateFileName), []byte("broken"), 0600); err != nil {
+				body := "broken"
+				if local == "interrupted translation" {
+					body = `{"translation_pending":true}`
+				}
+				if err := os.WriteFile(filepath.Join(cfg.GameDir, patcher.StateFileName), []byte(body), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -89,6 +93,10 @@ func TestDoctorSeparatesLocalAndRemoteDiagnostics(t *testing.T) {
 			}
 			if local == "invalid directory" {
 				if !strings.Contains(report, "目录校验: valid=false") {
+					t.Fatal(report)
+				}
+			} else if local == "interrupted translation" {
+				if !strings.Contains(report, "上次汉化未完成") {
 					t.Fatal(report)
 				}
 			} else if !strings.Contains(report, "实例状态: 读取失败") {

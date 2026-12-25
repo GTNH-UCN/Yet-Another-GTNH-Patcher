@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"html"
@@ -13,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -102,6 +102,7 @@ func NewHTTPClient(state proxy.State, timeout time.Duration) *http.Client {
 // ProbeGitHub 探测当前网络/代理配置到 GitHub API 的实际连通性与延迟（/rate_limit 不消耗配额）。
 func ProbeGitHub(ctx context.Context, state proxy.State) ProbeResult {
 	client := NewHTTPClient(state, 8*time.Second)
+	defer client.CloseIdleConnections()
 	start := time.Now()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/rate_limit", nil)
@@ -158,17 +159,22 @@ func FetchLatestRelease(ctx context.Context, client *http.Client, repo string) (
 		return nil, ctx.Err()
 	}
 
-	// 若触发 API 限流 (403/429) 或网络异常，直接走免 API 配额的 Web Release 解析通道
-	if status == http.StatusForbidden || status == http.StatusTooManyRequests || status == 0 {
-		if webRel, werr := fetchLatestReleaseViaWeb(ctx, client, repo); werr == nil && webRel != nil {
-			return webRel, nil
-		}
+	// 两条查询路径都失败时，保留网页上的标签或附件错误，避免只显示 API 限流。
+	fallback := func(apiErr error) (*ReleaseInfo, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if err != nil {
-			return nil, err
+		webRel, webErr := fetchLatestReleaseViaWeb(ctx, client, repo)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
+		if webErr != nil {
+			return nil, errors.Join(apiErr, fmt.Errorf("网页查询失败: %w", webErr))
+		}
+		return webRel, nil
+	}
+	if status == http.StatusForbidden || status == http.StatusTooManyRequests || status == 0 {
+		return fallback(err)
 	}
 	// 只有明确没有正式 latest 时才检查兼容的预发布列表，不能用其他版本掩盖查询失败。
 	if status != http.StatusNotFound {
@@ -184,30 +190,26 @@ func FetchLatestRelease(ctx context.Context, client *http.Client, repo string) (
 
 	resp, doErr := client.Do(req)
 	if doErr != nil {
-		if webRel, werr := fetchLatestReleaseViaWeb(ctx, client, repo); werr == nil && webRel != nil {
-			return webRel, nil
-		}
-		return nil, fmt.Errorf("请求 GitHub Releases 失败: %w", doErr)
+		return fallback(fmt.Errorf("请求 GitHub Releases 失败: %w", doErr))
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		if webRel, werr := fetchLatestReleaseViaWeb(ctx, client, repo); werr == nil && webRel != nil {
-			return webRel, nil
-		}
-	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, fmt.Errorf("仓库 %s 不存在或尚未发布任何 Release", repo)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("查询仓库 %s Release 返回 HTTP %d", repo, resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		err := fmt.Errorf("查询仓库 %s Release 返回 HTTP %d", repo, resp.StatusCode)
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+			return fallback(err)
+		}
+		return nil, err
 	}
 
 	var list []ReleaseInfo
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&list); err != nil {
+	if err := decodeRelease(resp.Body, &list); err != nil {
 		return nil, fmt.Errorf("解析 Release 列表失败: %w", err)
 	}
 	if list == nil {
@@ -254,16 +256,12 @@ func fetchLatestReleaseViaWeb(ctx context.Context, baseClient *http.Client, repo
 	if err != nil || resp.StatusCode < 300 || resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("仓库 %s 的最新 Release 重定向不可用", repo)
 	}
-	loc := location.EscapedPath()
-	const marker = "/releases/tag/"
-	idx := strings.Index(loc, marker)
-	if idx < 0 {
-		return nil, fmt.Errorf("仓库 %s 尚未发布可用 Release", repo)
+	if location.Host != "" && (!strings.EqualFold(location.Host, "github.com") || location.Scheme != "https" || location.User != nil) {
+		return nil, fmt.Errorf("仓库 %s 的 Release 重定向目标异常", repo)
 	}
-	rawTag := loc[idx+len(marker):]
-	tag, uerr := url.PathUnescape(rawTag)
-	if uerr != nil || tag == "" {
-		return nil, fmt.Errorf("Release 标签编码无效")
+	owner, tag, ok := strings.Cut(location.Path, "/releases/tag/")
+	if !ok || !strings.EqualFold(owner, "/"+repo) || tag == "" {
+		return nil, fmt.Errorf("仓库 %s 尚未发布可用 Release", repo)
 	}
 
 	assetsURL := (&url.URL{Scheme: "https", Host: "github.com", Path: "/" + repo + "/releases/expanded_assets/" + tag}).String()
@@ -282,11 +280,11 @@ func fetchLatestReleaseViaWeb(ctx context.Context, baseClient *http.Client, repo
 		return nil, fmt.Errorf("expanded_assets HTTP %d", aResp.StatusCode)
 	}
 
-	htmlBytes, err := io.ReadAll(io.LimitReader(aResp.Body, 1<<20))
+	htmlBytes, err := readReleaseBody(aResp.Body, 1<<20)
 	if err != nil {
 		return nil, err
 	}
-	assets := parseExpandedAssetsHTML(string(htmlBytes))
+	assets := parseExpandedAssetsHTML(string(htmlBytes), repo, tag)
 	if len(assets) == 0 {
 		return nil, fmt.Errorf("Release %s 未解析到可下载附件", tag)
 	}
@@ -299,7 +297,7 @@ func fetchLatestReleaseViaWeb(ctx context.Context, baseClient *http.Client, repo
 	}, nil
 }
 
-func parseExpandedAssetsHTML(document string) []ReleaseAsset {
+func parseExpandedAssetsHTML(document, repo, tag string) []ReleaseAsset {
 	rows := reExpandedRow.FindAllStringSubmatch(document, -1)
 	var assets []ReleaseAsset
 	for _, row := range rows {
@@ -310,10 +308,15 @@ func parseExpandedAssetsHTML(document string) []ReleaseAsset {
 		}
 		// href 属于 HTML 属性；先还原实体，再处理 URL 自身的百分号编码。
 		href := html.UnescapeString(hrefMatch[1])
-		nameEncoded := path.Base(href)
-		name, err := url.PathUnescape(nameEncoded)
-		if err != nil || name == "" {
-			name = nameEncoded
+		u, err := url.Parse(href)
+		if err != nil || u.Host != "" || u.Scheme != "" {
+			continue
+		}
+		owner, download, ok := strings.Cut(u.Path, "/releases/download/")
+		name, matched := strings.CutPrefix(download, tag+"/")
+		// URL.Path 已解码一次。标签自身可含斜线，剩余部分只能是单个附件名。
+		if !ok || !strings.EqualFold(owner, "/"+repo) || !matched || name == "" || strings.ContainsAny(name, `/\`) {
+			continue
 		}
 		digest := strings.ToLower(reAssetDigestHex.FindString(block))
 		assets = append(assets, ReleaseAsset{
@@ -324,6 +327,25 @@ func parseExpandedAssetsHTML(document string) []ReleaseAsset {
 		})
 	}
 	return assets
+}
+
+func readReleaseBody(r io.Reader, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, errors.New("Release 元数据超过大小限制")
+	}
+	return body, nil
+}
+
+func decodeRelease(r io.Reader, target any) error {
+	body, err := readReleaseBody(r, 2<<20)
+	if err != nil {
+		return err
+	}
+	return jsonv2.Unmarshal(body, target)
 }
 
 func getReleaseJSON(ctx context.Context, client *http.Client, endpoint string) (*ReleaseInfo, int, error) {
@@ -343,7 +365,7 @@ func getReleaseJSON(ctx context.Context, client *http.Client, endpoint string) (
 		return nil, resp.StatusCode, fmt.Errorf("GitHub API 返回 HTTP %d", resp.StatusCode)
 	}
 	var info ReleaseInfo
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&info); err != nil {
+	if err := decodeRelease(resp.Body, &info); err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("解析 Release 元数据失败: %w", err)
 	}
 	if strings.TrimSpace(info.TagName) == "" || info.Draft {
@@ -362,6 +384,7 @@ func DownloadAsset(
 	onProgress func(ProgressReport),
 ) error {
 	dlClient := NewHTTPClient(state, 0)
+	defer dlClient.CloseIdleConnections()
 	threads = normalizeThreads(threads)
 
 	type candidate struct {
@@ -379,7 +402,14 @@ func DownloadAsset(
 		return errors.New("附件缺少可用的下载 URL")
 	}
 
-	expectedSHA := parseSHA256Digest(asset.Digest)
+	expectedSHA, err := parseSHA256Digest(asset.Digest)
+	if err != nil {
+		return err
+	}
+	// 缺少摘要时无法验证不同响应是否来自同一版附件，整包使用一次响应。
+	if expectedSHA == "" {
+		threads = 1
+	}
 	var lastErr error
 
 	for _, cand := range candidates {
@@ -389,6 +419,9 @@ func DownloadAsset(
 		err := downloadSmart(ctx, dlClient, cand.url, cand.accept, asset.Size, threads, expectedSHA, destPath, onProgress)
 		if err == nil {
 			return nil
+		}
+		if localFileError(err) {
+			return fmt.Errorf("保存附件 %s 失败: %w", asset.Name, err)
 		}
 		lastErr = err
 	}
@@ -406,7 +439,10 @@ func DownloadURL(
 	destPath string,
 	onProgress func(ProgressReport),
 ) error {
-	expectedSHA := parseSHA256Digest(expectedSHA256)
+	expectedSHA, err := parseSHA256Digest(expectedSHA256)
+	if err != nil {
+		return err
+	}
 	threads = normalizeThreads(threads)
 	accept := "*/*"
 	if strings.HasPrefix(rawURL, "https://api.github.com/repos/") && strings.Contains(rawURL, "/contents/") {
@@ -418,6 +454,7 @@ func DownloadURL(
 type rangeChunk struct {
 	start int64
 	end   int64 // 闭区间 [start, end]
+	total int64
 }
 
 // downloadSmart 先发起首字节 Range 探测以解析 CDN 最终重定向 URL 与分片支持情况：
@@ -435,6 +472,9 @@ func downloadSmart(
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if knownSize < -1 {
+		return fmt.Errorf("下载大小无效: %d", knownSize)
 	}
 	if knownSize >= 0 && knownSize < minMultipartSize {
 		threads = 1
@@ -456,7 +496,8 @@ func downloadSmart(
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && probeReq.Header.Get("Range") != "" && strings.TrimSpace(resp.Header.Get("Content-Range")) == "bytes */0" {
+	probing := probeReq.Header.Get("Range") != ""
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && probing && knownSize < 0 && strings.TrimSpace(resp.Header.Get("Content-Range")) == "bytes */0" {
 		_ = resp.Body.Close()
 		return downloadSmart(ctx, client, targetURL, accept, 0, 1, expectedSHA, destPath, onProgress)
 	}
@@ -464,32 +505,32 @@ func downloadSmart(
 	// 场景 A：服务端返回 200 OK（未启用 Range 或单线程模式），直接复用该响应体写入完成下载
 	if resp.StatusCode == http.StatusOK {
 		defer resp.Body.Close()
-		total := resp.ContentLength
-		if total <= 0 && knownSize > 0 {
-			total = knownSize
-		}
-		return saveSingleStream(ctx, resp.Body, total, expectedSHA, destPath, onProgress)
+		return saveFullResponse(ctx, resp, knownSize, expectedSHA, destPath, onProgress)
 	}
 
 	// 场景 B：服务端支持 206 Partial Content
-	if resp.StatusCode == http.StatusPartialContent {
-		firstByte, readErr := io.ReadAll(io.LimitReader(resp.Body, 4))
+	if resp.StatusCode == http.StatusPartialContent && probing {
+		totalSize, err := validateRange(resp, rangeChunk{total: knownSize})
+		if err != nil {
+			_ = resp.Body.Close()
+			return err
+		}
+		firstByte, readErr := io.ReadAll(io.LimitReader(resp.Body, 2))
 		finalURL := targetURL
 		if resp.Request != nil && resp.Request.URL != nil {
 			finalURL = resp.Request.URL.String()
 		}
-		totalSize := parseContentRangeTotal(resp.Header.Get("Content-Range"))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			return readErr
 		}
-		if totalSize <= 0 {
-			totalSize = knownSize
+		if len(firstByte) != 1 {
+			return fmt.Errorf("Range 探测应返回 1 字节，实际读取 %d 字节", len(firstByte))
 		}
 
-		// 若总大小未知或过小，退回单流全量拉取最终 CDN URL
-		if totalSize < minMultipartSize || threads <= 1 {
-			return downloadSingleWithRetry(ctx, client, finalURL, accept, totalSize, expectedSHA, destPath, onProgress)
+		// 探测未提供总大小或文件过小时，使用完整响应，仍须遵守清单大小。
+		if totalSize < minMultipartSize {
+			return downloadSingleWithRetry(ctx, client, finalURL, accept, max(knownSize, totalSize), expectedSHA, destPath, onProgress)
 		}
 
 		return downloadMultipart(ctx, client, finalURL, firstByte, totalSize, threads, expectedSHA, destPath, onProgress)
@@ -510,11 +551,11 @@ func downloadMultipart(
 	destPath string,
 	onProgress func(ProgressReport),
 ) error {
-	tmpPath := destPath + ".part"
-	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	out, err := os.CreateTemp(filepath.Dir(destPath), ".yagp-download-*.part")
 	if err != nil {
 		return err
 	}
+	tmpPath := out.Name()
 	closed := false
 	defer func() {
 		if !closed {
@@ -673,6 +714,9 @@ func fetchChunkWithRetry(
 			downloaded.Add(-written)
 		}
 		lastErr = err
+		if localFileError(err) || attempt == 3 {
+			break
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -704,8 +748,8 @@ func fetchChunkOnce(
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusPartialContent {
-		return 0, fmt.Errorf("期望 HTTP 206，实际返回 %d", resp.StatusCode)
+	if _, err := validateRange(resp, ch); err != nil {
+		return 0, err
 	}
 
 	expectedLen := ch.end - ch.start + 1
@@ -738,6 +782,11 @@ func fetchChunkOnce(
 	if written != expectedLen {
 		return written, fmt.Errorf("分片长度不完整 (%d/%d)", written, expectedLen)
 	}
+	if n, err := io.ReadFull(resp.Body, buf[:1]); n != 0 {
+		return written, errors.New("分片超出请求范围")
+	} else if err != io.EOF {
+		return written, err
+	}
 	return written, nil
 }
 
@@ -758,12 +807,10 @@ func buildChunks(startOffset, totalSize int64, threads int) []rangeChunk {
 	}
 
 	var chunks []rangeChunk
-	for cur := startOffset; cur < totalSize; cur += chunkSize {
-		end := cur + chunkSize - 1
-		if end >= totalSize {
-			end = totalSize - 1
-		}
-		chunks = append(chunks, rangeChunk{start: cur, end: end})
+	for cur := startOffset; cur < totalSize; {
+		next := cur + min(chunkSize, totalSize-cur)
+		chunks = append(chunks, rangeChunk{start: cur, end: next - 1, total: totalSize})
+		cur = next
 	}
 	return chunks
 }
@@ -792,23 +839,31 @@ func downloadSingleWithRetry(
 			lastErr = err
 			continue
 		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			_ = resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
-			continue
-		}
-		total := resp.ContentLength
-		if total <= 0 && knownSize > 0 {
-			total = knownSize
-		}
-		err = saveSingleStream(ctx, resp.Body, total, expectedSHA, destPath, onProgress)
+		err = saveFullResponse(ctx, resp, knownSize, expectedSHA, destPath, onProgress)
 		_ = resp.Body.Close()
-		if err == nil {
-			return nil
+		if err == nil || localFileError(err) {
+			return err
 		}
 		lastErr = err
 	}
 	return lastErr
+}
+
+// 换线路无法解决本地磁盘、文件占用或权限错误，保留首次错误供用户诊断。
+func localFileError(err error) bool {
+	var pathErr *os.PathError
+	var linkErr *os.LinkError
+	return errors.As(err, &pathErr) || errors.As(err, &linkErr)
+}
+
+func saveFullResponse(ctx context.Context, resp *http.Response, knownSize int64, expectedSHA, destPath string, onProgress func(ProgressReport)) error {
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Range") != "" {
+		return fmt.Errorf("需要完整的 HTTP 200 响应，实际返回 HTTP %d", resp.StatusCode)
+	}
+	if knownSize >= 0 && resp.ContentLength >= 0 && knownSize != resp.ContentLength {
+		return fmt.Errorf("下载大小不符，预期 %d 字节，响应声明 %d 字节", knownSize, resp.ContentLength)
+	}
+	return saveSingleStream(ctx, resp.Body, max(knownSize, resp.ContentLength), expectedSHA, destPath, onProgress)
 }
 
 func saveSingleStream(
@@ -819,11 +874,11 @@ func saveSingleStream(
 	destPath string,
 	onProgress func(ProgressReport),
 ) error {
-	tmpPath := destPath + ".part"
-	out, err := os.Create(tmpPath)
+	out, err := os.CreateTemp(filepath.Dir(destPath), ".yagp-download-*.part")
 	if err != nil {
 		return err
 	}
+	tmpPath := out.Name()
 	closed := false
 	defer func() {
 		if !closed {
@@ -839,6 +894,16 @@ func saveSingleStream(
 	var downloaded int64
 	startTime := time.Now()
 	lastReport := time.Time{}
+	lastBytes := int64(-1)
+	report := func() {
+		elapsed := time.Since(startTime).Seconds()
+		var speed float64
+		if elapsed > 0.02 {
+			speed = float64(downloaded) / elapsed
+		}
+		onProgress(ProgressReport{Downloaded: downloaded, Total: total, BytesPerSec: speed, Threads: 1})
+		lastReport, lastBytes = time.Now(), downloaded
+	}
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -846,23 +911,15 @@ func saveSingleStream(
 		}
 		n, rerr := body.Read(buf)
 		if n > 0 {
+			if total >= 0 && int64(n) > total-downloaded {
+				return fmt.Errorf("下载超出预期大小 %d 字节", total)
+			}
 			if _, werr := writer.Write(buf[:n]); werr != nil {
 				return werr
 			}
 			downloaded += int64(n)
-			if onProgress != nil && (time.Since(lastReport) >= 80*time.Millisecond || rerr == io.EOF) {
-				elapsed := time.Since(startTime).Seconds()
-				var speed float64
-				if elapsed > 0.02 {
-					speed = float64(downloaded) / elapsed
-				}
-				onProgress(ProgressReport{
-					Downloaded:  downloaded,
-					Total:       total,
-					BytesPerSec: speed,
-					Threads:     1,
-				})
-				lastReport = time.Now()
+			if onProgress != nil && time.Since(lastReport) >= 80*time.Millisecond {
+				report()
 			}
 		}
 		if rerr == io.EOF {
@@ -873,6 +930,9 @@ func saveSingleStream(
 		}
 	}
 
+	if total >= 0 && downloaded != total {
+		return fmt.Errorf("下载不完整，只收到 %d/%d 字节: %w", downloaded, total, io.ErrUnexpectedEOF)
+	}
 	if err := out.Close(); err != nil {
 		return err
 	}
@@ -883,6 +943,10 @@ func saveSingleStream(
 		if !strings.EqualFold(actualSHA, expectedSHA) {
 			return fmt.Errorf("SHA-256 校验不匹配（期望 %s，实际 %s）", expectedSHA[:12], actualSHA[:12])
 		}
+	}
+	if onProgress != nil && (lastBytes != downloaded || total < 0) {
+		total = downloaded
+		report()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -924,21 +988,28 @@ func (r downloadContextReader) Read(p []byte) (int, error) {
 	return r.source.Read(p)
 }
 
-// parseContentRangeTotal 解析 "bytes 0-0/2098414" 中的文件总字节数。
-func parseContentRangeTotal(header string) int64 {
-	idx := strings.LastIndexByte(header, '/')
-	if idx < 0 || idx+1 >= len(header) {
-		return 0
+// 首字节探测与后续分片均须匹配请求区间，不能只相信响应体长度。
+func validateRange(resp *http.Response, ch rangeChunk) (int64, error) {
+	if resp.StatusCode != http.StatusPartialContent {
+		return 0, fmt.Errorf("期望 HTTP 206，实际返回 %d", resp.StatusCode)
 	}
-	totalStr := strings.TrimSpace(header[idx+1:])
-	if totalStr == "*" {
-		return 0
+	header := resp.Header.Get("Content-Range")
+	unit, value, _ := strings.Cut(strings.TrimSpace(header), " ")
+	span, total, ok := strings.Cut(value, "/")
+	if !ok || !strings.EqualFold(unit, "bytes") || span != fmt.Sprintf("%d-%d", ch.start, ch.end) || len(resp.Header.Values("Content-Range")) != 1 {
+		return 0, fmt.Errorf("Content-Range 与请求区间 %d-%d 不符: %q", ch.start, ch.end, header)
 	}
-	v, err := strconv.ParseInt(totalStr, 10, 64)
-	if err != nil || v <= 0 {
-		return 0
+	if resp.ContentLength >= 0 && resp.ContentLength != ch.end-ch.start+1 {
+		return 0, fmt.Errorf("分片长度与请求区间不符: %d 字节", resp.ContentLength)
 	}
-	return v
+	if total == "*" && ch.start == 0 && ch.end == 0 {
+		return -1, nil
+	}
+	n, err := strconv.ParseUint(total, 10, 63)
+	if err != nil || int64(n) <= ch.end || ch.total >= 0 && int64(n) != ch.total {
+		return 0, fmt.Errorf("Content-Range 总大小无效或与预期不符: %q", header)
+	}
+	return int64(n), nil
 }
 
 func normalizeThreads(threads int) int {
@@ -951,13 +1022,16 @@ func normalizeThreads(threads int) int {
 	return threads
 }
 
-func parseSHA256Digest(raw string) string {
+func parseSHA256Digest(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
 	s := strings.TrimSpace(strings.ToLower(raw))
 	s = strings.TrimPrefix(s, "sha256:")
-	if len(s) == 64 {
-		return s
+	if _, err := hex.DecodeString(s); len(s) != sha256.Size*2 || err != nil {
+		return "", errors.New("下载摘要不是有效的 SHA-256")
 	}
-	return ""
+	return s, nil
 }
 
 func setGitHubHeaders(req *http.Request, accept string) {

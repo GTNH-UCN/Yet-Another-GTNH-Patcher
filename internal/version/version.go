@@ -2,7 +2,7 @@ package version
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +14,7 @@ import (
 
 // 编译期可通过 -ldflags "-X github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/version.Version=..." 注入。
 var (
-	Version   = "2.0.1"
+	Version   = "2.0.2"
 	Commit    = "dev"
 	BuildTime = "local"
 )
@@ -302,7 +302,7 @@ func CheckRemote(ctx context.Context, client *http.Client, repo, branch string) 
 		if (status == http.StatusForbidden || status == http.StatusTooManyRequests) && sawNotFound {
 			continue
 		}
-		if status < 200 || status >= 300 {
+		if status != http.StatusOK {
 			lastErr = fmt.Errorf("HTTP %d (%s)", status, ep.url)
 			continue
 		}
@@ -315,7 +315,15 @@ func CheckRemote(ctx context.Context, client *http.Client, repo, branch string) 
 		if strings.TrimSpace(manifest.ReleaseURL) == "" {
 			manifest.ReleaseURL = fmt.Sprintf("https://github.com/%s/releases/latest", repo)
 		}
-		return Evaluate(Version, manifest)
+		result, err := Evaluate(Version, manifest)
+		if err != nil {
+			lastErr = fmt.Errorf("远端 version.json 校验失败: %w", err)
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return CheckResult{}, err
+		}
+		return result, nil
 	}
 
 	// 取消优先于此前的 404，不能把中断的检测报告成“尚未发布”。
@@ -352,9 +360,16 @@ func fetchBytes(ctx context.Context, client *http.Client, url, accept string) ([
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, resp.StatusCode, nil
+	}
+	const limit = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, resp.StatusCode, err
+	}
+	if len(data) > limit {
+		return nil, resp.StatusCode, errors.New("远端 version.json 超过 1 MiB")
 	}
 	return data, resp.StatusCode, nil
 }

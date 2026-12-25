@@ -125,7 +125,7 @@ func TestWebReleasePreservesTagPathAndUnknownSize(t *testing.T) {
 				if req.URL.Path != "/owner/repo/releases/expanded_assets/"+tag || req.URL.Fragment != "" || req.URL.RawQuery != "" {
 					t.Fatalf("incorrect tag URL: %s", req.URL)
 				}
-				return protocolResponse(req, 200, `<li class="Box-row"><a href="/owner/repo/releases/download/v1/archive.zip">archive</a></li>`), nil
+				return protocolResponse(req, 200, `<li class="Box-row"><a href="/owner/repo/releases/download/`+url.PathEscape(tag)+`/archive.zip">archive</a></li>`), nil
 			})}
 			rel, err := FetchLatestRelease(context.Background(), client, "owner/repo")
 			if err != nil || rel.TagName != tag || len(rel.Assets) != 1 || rel.Assets[0].Size != -1 {

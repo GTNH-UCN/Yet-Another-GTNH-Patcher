@@ -128,7 +128,7 @@ func (p *PreparedModPatch) backup(ctx context.Context, pending []stagedFile, del
 		_, e = p.root.writeStream(ctx, backupRel, original, false)
 		e = errors.Join(e, original.Close())
 		if e != nil {
-			return journal, e
+			return journal, fmt.Errorf("备份文件 %s 失败: %w", entry.Path, e)
 		}
 		digest, e := p.root.digest(ctx, backupRel)
 		if e != nil {

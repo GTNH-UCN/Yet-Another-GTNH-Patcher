@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -29,7 +28,7 @@ type testRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f testRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// 通过真实准备接口生成名单，所有网络与文件仅限测试服务器和临时目录。
+// 通过真实准备接口生成名单，只使用内存响应和临时目录。
 func preparedTestModel(t *testing.T, clear bool) (Model, *patcher.PreparedModPatch) {
 	t.Helper()
 	dir := t.TempDir()
@@ -59,7 +58,8 @@ func preparedTestModel(t *testing.T, clear bool) (Model, *patcher.PreparedModPat
 	}
 	hash := sha256.Sum256(body)
 	const commit = "1111111111111111111111111111111111111111"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := &http.Client{Transport: testRoundTrip(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
 		switch r.URL.Path {
 		case "/repos/owner/repo/commits/main":
 			_ = json.NewEncoder(w).Encode(map[string]any{"sha": commit})
@@ -68,15 +68,7 @@ func preparedTestModel(t *testing.T, clear bool) (Model, *patcher.PreparedModPat
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	t.Cleanup(server.Close)
-	serverURL, _ := url.Parse(server.URL)
-	client := &http.Client{Transport: testRoundTrip(func(r *http.Request) (*http.Response, error) {
-		copy := r.Clone(r.Context())
-		u := *r.URL
-		u.Scheme, u.Host = serverURL.Scheme, serverURL.Host
-		copy.URL = &u
-		return http.DefaultTransport.RoundTrip(copy)
+		return w.Result(), nil
 	})}
 	check, err := patcher.CheckModPatch(context.Background(), client, "owner/repo", dir)
 	if err != nil {

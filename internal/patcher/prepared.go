@@ -61,14 +61,19 @@ func PrepareModPatch(ctx context.Context, proxyState proxy.State, threads int, c
 	if err != nil {
 		return nil, err
 	}
-	root.modPatch = true
 	p := &PreparedModPatch{GameDir: root.path, root: root, check: check, proxyState: proxyState, threads: threads, targets: map[string]fileIdentity{}}
 	defer func() {
 		if prepared == nil {
 			err = errors.Join(err, p.Close())
 		}
 	}()
-	if _, err = LoadState(root.path); err != nil {
+	if err = root.checkLayout(); err != nil {
+		return nil, err
+	}
+	if err = root.validateTargets(ctx, &snapshot); err != nil {
+		return nil, err
+	}
+	if _, err = root.loadState(); err != nil {
 		return nil, err
 	}
 	if p.ignored, p.ignoreIdentity, err = readIgnore(ctx, root); err != nil {
@@ -79,7 +84,6 @@ func PrepareModPatch(ctx context.Context, proxyState proxy.State, threads int, c
 	}
 	p.removalPaths = removalCandidates(p.local, &snapshot, p.ignored)
 	p.RemovalPaths = slices.Clone(p.removalPaths)
-	resolvedTargets := map[string]string{}
 	for _, file := range snapshot.Files {
 		if err = ctx.Err(); err != nil {
 			return nil, err
@@ -89,15 +93,6 @@ func PrepareModPatch(ctx context.Context, proxyState proxy.State, threads int, c
 			return nil, e
 		}
 		p.targets[file.Path] = id
-		resolved, e := payloadTarget(root, file.Path)
-		if e != nil {
-			return nil, e
-		}
-		key := instancePathKey(resolved)
-		if previous, ok := resolvedTargets[key]; ok {
-			return nil, fmt.Errorf("补丁路径指向同一目标: %s 与 %s", previous, file.Path)
-		}
-		resolvedTargets[key] = file.Path
 		if id.info != nil && (!strings.EqualFold(id.digest, file.SHA256) || id.size != file.Size) {
 			if e = root.checkWritableTarget(file.Path); e != nil {
 				return nil, e
@@ -105,9 +100,6 @@ func PrepareModPatch(ctx context.Context, proxyState proxy.State, threads int, c
 		}
 	}
 	for _, dir := range snapshot.Directories {
-		if _, e := payloadTarget(root, dir); e != nil {
-			return nil, e
-		}
 		info, e := root.stat(dir)
 		if e == nil && !info.IsDir() {
 			return nil, fmt.Errorf("目录目标已是文件: %s", dir)
@@ -150,6 +142,9 @@ func RefreshPreparedAfterTranslation(ctx context.Context, p *PreparedModPatch) e
 }
 
 func (p *PreparedModPatch) recheck(ctx context.Context, targets bool) error {
+	if err := p.root.checkLayout(); err != nil {
+		return err
+	}
 	ignored, id, err := readIgnore(ctx, p.root)
 	if err != nil {
 		return err
@@ -202,6 +197,9 @@ func (p *PreparedModPatch) recheck(ctx context.Context, targets bool) error {
 }
 
 func (p *PreparedModPatch) checkDependencies(deleted []string) error {
+	if len(deleted) == 0 {
+		return nil
+	}
 	removals, err := p.root.removalEntries(deleted)
 	if err != nil {
 		return err
@@ -248,6 +246,7 @@ func (p *PreparedModPatch) acceptInstalledAliases(ctx context.Context, file Patc
 	if !strings.EqualFold(installed.digest, file.SHA256) || installed.size != file.Size {
 		return fmt.Errorf("安装后校验失败: %s", file.Path)
 	}
+	p.targets[file.Path] = installed
 	installedTarget, err := p.root.root.Stat(installed.resolved)
 	if err != nil {
 		return err
@@ -293,6 +292,7 @@ func (p *PreparedModPatch) stage(ctx context.Context, temp string, progress func
 		pending = append(pending, stagedFile{entry: file, path: filepath.Join(temp, fmt.Sprint(len(pending))), existed: id.info != nil})
 	}
 	client := netclient.NewHTTPClient(p.proxyState, 0)
+	defer client.CloseIdleConnections()
 	for i, item := range pending {
 		if err := ctx.Err(); err != nil {
 			return nil, stats, err
@@ -303,7 +303,7 @@ func (p *PreparedModPatch) stage(ctx context.Context, temp string, progress func
 		}
 		err := netclient.DownloadURL(ctx, client, threads, item.entry.Size, item.entry.URL, item.entry.SHA256, item.path, func(report netclient.ProgressReport) {
 			if progress != nil {
-				fraction := 0.0
+				fraction := 1.0
 				if report.Total > 0 {
 					fraction = float64(report.Downloaded) / float64(report.Total)
 				}
@@ -356,7 +356,16 @@ func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, deleted, ig
 	sort.Strings(merged)
 	merged = slices.Compact(merged)
 	ignoreChanged := !sameNames(merged, p.ignored)
+	var ignoreContent string
 	if ignoreChanged {
+		ignoreContent = strings.Join(merged, "\n") + "\n"
+		// 读取时会剥离一个 UTF-8 BOM，首个文件名本身含 BOM 时需另加文件头。
+		if strings.HasPrefix(ignoreContent, "\ufeff") {
+			ignoreContent = "\ufeff" + ignoreContent
+		}
+		if len(ignoreContent) > maxIgnoreBytes {
+			return stats, errors.New("合并后的忽略列表超过 1 MiB，请先精简 mods/.yagcignore")
+		}
 		if err = p.root.checkWritableTarget(IgnorePath); err != nil {
 			return stats, err
 		}
@@ -376,6 +385,9 @@ func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, deleted, ig
 	if err = p.checkDependencies(deleted); err != nil {
 		return stats, err
 	}
+	if progress != nil {
+		progress(StageProgress{Stage: "backup", Description: "正在复核并备份将要修改的文件", Percent: 0.85})
+	}
 	journal, err := p.backup(ctx, pending, deleted, ignoreChanged)
 	if journal != nil {
 		stats.BackupPath = journal.absolutePath
@@ -392,14 +404,10 @@ func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, deleted, ig
 		return stats, err
 	}
 	if ignoreChanged {
-		content := ""
-		if len(merged) > 0 {
-			content = strings.Join(merged, "\n") + "\n"
-		}
 		if err = journal.before(IgnorePath); err != nil {
 			return stats, err
 		}
-		if _, err = p.root.writeStream(ctx, IgnorePath, strings.NewReader(content), false); err != nil {
+		if _, err = p.root.writeStream(ctx, IgnorePath, strings.NewReader(ignoreContent), false); err != nil {
 			return stats, err
 		}
 		if err = journal.after(IgnorePath); err != nil {
@@ -447,17 +455,21 @@ func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, deleted, ig
 			return stats, e
 		}
 		_, err = p.root.writeStream(ctx, item.entry.Path, file, false)
-		err = errors.Join(err, file.Close())
+		closeErr := file.Close()
 		if err != nil {
-			return stats, err
+			return stats, fmt.Errorf("写入补丁文件 %s 失败: %w", item.entry.Path, errors.Join(err, closeErr))
 		}
-		if err = p.acceptInstalledAliases(ctx, item.entry); err != nil {
-			return stats, err
-		}
+		// 替换已生效，后续取消或校验失败也必须如实报告。
 		if item.existed {
 			stats.Updated++
 		} else {
 			stats.Added++
+		}
+		if closeErr != nil {
+			return stats, closeErr
+		}
+		if err = p.acceptInstalledAliases(ctx, item.entry); err != nil {
+			return stats, err
 		}
 		if err = journal.after(item.entry.Path); err != nil {
 			return stats, err
@@ -469,7 +481,8 @@ func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, deleted, ig
 	if progress != nil {
 		progress(StageProgress{Stage: "cleanup", Description: "正在清理已确认的 Mod 文件", Percent: 0.98})
 	}
-	if err = p.recheck(ctx, false); err != nil {
+	// 清理旧版前必须确认原有目标和本轮已安装目标仍完整。
+	if err = p.recheck(ctx, true); err != nil {
 		return stats, err
 	}
 	if err = p.checkDependencies(deleted); err != nil {
@@ -504,7 +517,7 @@ func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, deleted, ig
 	if progress != nil {
 		progress(StageProgress{Stage: "verify", Description: "正在验证完整客户端文件", Percent: 0.99})
 	}
-	clean, err := isLocalModPatchClean(ctx, p.root.path, p.check.manifest)
+	clean, err := p.root.verifyManifest(ctx, p.check.manifest)
 	if err != nil {
 		return stats, err
 	}
@@ -514,7 +527,7 @@ func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, deleted, ig
 	if err = ctx.Err(); err != nil {
 		return stats, err
 	}
-	state, err := LoadState(p.root.path)
+	state, err := p.root.loadState()
 	if err != nil {
 		return stats, err
 	}
@@ -524,11 +537,14 @@ func ApplyPreparedModPatch(ctx context.Context, p *PreparedModPatch, deleted, ig
 	if err = ctx.Err(); err != nil {
 		return stats, err
 	}
-	if err = SaveState(p.root.path, state); err != nil {
-		return stats, err
+	if err = p.root.saveState(state); err != nil {
+		return stats, fmt.Errorf("保存补丁状态失败: %w", err)
 	}
 	if err = journal.finish("complete", ""); err != nil {
 		return stats, err
+	}
+	if progress != nil {
+		progress(StageProgress{Stage: "complete", Description: "补丁已验证，实例状态已保存", Percent: 1})
 	}
 	return stats, nil
 }

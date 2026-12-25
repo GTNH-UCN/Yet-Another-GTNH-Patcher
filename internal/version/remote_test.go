@@ -109,6 +109,44 @@ func TestCheckRemoteRejectsInvalidManifest(t *testing.T) {
 	}
 }
 
+func TestInvalidRawCannotMaskValidCompatibilityCheck(t *testing.T) {
+	raw := updateManifestJSON(t)
+	var policy RemoteManifest
+	if err := json.Unmarshal([]byte(raw), &policy); err != nil {
+		t.Fatal(err)
+	}
+	policy.ForceVersion = policy.LatestVersion
+	fallback, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"incomplete object", 200, "{}"},
+		{"partial response", 206, raw},
+		{"duplicate field", 200, `{"force_version":"0.0.1",` + raw[1:]},
+		{"over limit", 200, raw + strings.Repeat(" ", 1<<20) + "!"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := &http.Client{Transport: updateRoundTripper(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.URL.Host == "raw.githubusercontent.com" {
+					return updateResponse(tc.status, tc.body), nil
+				}
+				return updateResponse(200, string(fallback)), nil
+			})}
+			res, err := CheckRemote(t.Context(), client, "owner/repo", "main")
+			if err != nil || calls != 2 || res.Level != UpdateForce {
+				t.Errorf("未正确检查备用响应: %+v %v 请求 %d", res, err, calls)
+			}
+		})
+	}
+}
+
 func TestCheckRemoteUnpublished(t *testing.T) {
 	for _, apiStatus := range []int{http.StatusNotFound, http.StatusForbidden, http.StatusTooManyRequests} {
 		t.Run(fmt.Sprint(apiStatus), func(t *testing.T) {

@@ -64,15 +64,11 @@ type archiveEntry struct {
 
 // ExtractArchive 校验归档目录后解压；每个文件替换失败时保留该文件原内容。
 func ExtractArchive(ctx context.Context, archivePath, destDir string, opts ExtractOptions) (SyncStats, error) {
-	entries, closer, err := readArchiveEntries(archivePath)
+	entries, closer, err := readArchiveEntries(archivePath, opts)
 	if err != nil {
 		return SyncStats{}, err
 	}
 	defer closer.Close()
-	entries, err = prepareArchiveEntries(entries, opts)
-	if err != nil {
-		return SyncStats{}, err
-	}
 	if err = os.MkdirAll(destDir, 0755); err != nil {
 		return SyncStats{}, err
 	}
@@ -87,8 +83,8 @@ func ExtractArchive(ctx context.Context, archivePath, destDir string, opts Extra
 	return applyPreparedArchiveEntries(ctx, root, entries, opts)
 }
 
-// readArchiveEntries 保持归档句柄打开，调用方必须关闭返回的资源。
-func readArchiveEntries(archivePath string) ([]archiveEntry, io.Closer, error) {
+// readArchiveEntries 返回经过路径校验的条目，调用方必须关闭归档句柄。
+func readArchiveEntries(archivePath string, opts ExtractOptions) ([]archiveEntry, io.Closer, error) {
 	lower := strings.ToLower(archivePath)
 	if !strings.HasSuffix(lower, ".7z") && !strings.HasSuffix(lower, ".zip") {
 		f, err := os.Open(archivePath)
@@ -139,12 +135,17 @@ func readArchiveEntries(archivePath string) ([]archiveEntry, io.Closer, error) {
 			return nil, nil, err
 		}
 	}
+	entries, err := prepareArchiveEntries(entries, opts)
+	if err != nil {
+		return nil, nil, errors.Join(err, closer.Close())
+	}
 	return entries, closer, nil
 }
 
 func prepareArchiveEntries(entries []archiveEntry, opts ExtractOptions) ([]archiveEntry, error) {
 	prefix := detectSingleWrapperPrefix(entries)
 	var prepared []archiveEntry
+	hasPayload := false
 	for _, e := range entries {
 		e.relPath = trimWrapper(e.relPath, prefix)
 		if e.relPath == "" {
@@ -157,7 +158,13 @@ func prepareArchiveEntries(entries []archiveEntry, opts ExtractOptions) ([]archi
 			return nil, err
 		}
 		e.skipped = opts.ExcludeRootDocs && !e.isDir && isExcludedRootDoc(e.relPath)
+		if !e.isDir && !e.skipped {
+			hasPayload = true
+		}
 		prepared = append(prepared, e)
+	}
+	if !hasPayload {
+		return nil, errors.New("汉化包中没有可安装的文件，请检查压缩包内容")
 	}
 	if err := validateArchivePaths(prepared); err != nil {
 		return nil, err
@@ -166,7 +173,10 @@ func prepareArchiveEntries(entries []archiveEntry, opts ExtractOptions) ([]archi
 }
 
 func preflightArchiveTargets(ctx context.Context, root *instanceRoot, entries []archiveEntry, incremental bool) error {
-	resolvedFiles := make(map[string]string)
+	if err := root.checkLayout(); err != nil {
+		return err
+	}
+	resolvedEntries := make([]archiveEntry, 0, len(entries))
 	for _, e := range entries {
 		if e.skipped {
 			continue
@@ -178,6 +188,7 @@ func preflightArchiveTargets(ctx context.Context, root *instanceRoot, entries []
 		if err != nil {
 			return fmt.Errorf("检查路径 %s 失败: %w", e.relPath, err)
 		}
+		resolvedEntries = append(resolvedEntries, archiveEntry{relPath: filepath.ToSlash(resolved), isDir: e.isDir})
 		if e.isDir {
 			info, err := root.root.Stat(resolved)
 			if err == nil && !info.IsDir() {
@@ -188,11 +199,6 @@ func preflightArchiveTargets(ctx context.Context, root *instanceRoot, entries []
 			}
 			continue
 		}
-		key := strings.ToLower(resolved)
-		if previous, ok := resolvedFiles[key]; ok {
-			return fmt.Errorf("补丁路径指向同一目标: %s 与 %s", previous, e.relPath)
-		}
-		resolvedFiles[key] = e.relPath
 		info, err := root.root.Stat(resolved)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -231,7 +237,7 @@ func preflightArchiveTargets(ctx context.Context, root *instanceRoot, entries []
 			return fmt.Errorf("目标文件为只读，请先自行调整权限: %s", e.relPath)
 		}
 	}
-	return nil
+	return validateArchivePaths(resolvedEntries)
 }
 
 func applyPreparedArchiveEntries(ctx context.Context, root *instanceRoot, entries []archiveEntry, opts ExtractOptions) (SyncStats, error) {

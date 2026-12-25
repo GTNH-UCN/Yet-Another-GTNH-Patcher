@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 )
@@ -17,6 +18,12 @@ func doDownloadRequest(client *http.Client, req *http.Request, idle time.Duratio
 	resp, err := client.Do(req.Clone(ctx))
 	if err != nil {
 		cancel(nil)
+		// CDN 重定向可能携带短期签名。保留可解包的网络错误，日志中不显示凭据。
+		if u, ok := err.(*url.Error); ok {
+			safe := *u
+			safe.URL = req.URL.Scheme + "://" + req.URL.Host + req.URL.EscapedPath()
+			return nil, &safe
+		}
 		return nil, err
 	}
 	body := &idleReadCloser{body: resp.Body, ctx: ctx, cancel: cancel, idle: idle, deadline: time.Now().Add(idle)}

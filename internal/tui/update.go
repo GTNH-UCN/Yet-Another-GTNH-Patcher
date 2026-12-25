@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -110,7 +111,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.checkingRemote = false
 		m.transCheck, m.transErr = msg.translation, ""
 		if msg.translationErr != nil {
-			m.transCheck = nil
 			m.transErr = msg.translationErr.Error()
 			m.appendLog("err", "获取汉化包版本失败: "+m.transErr)
 		}
@@ -169,28 +169,39 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.applyPrepared(nil, nil)
 		}
 		if msg.err != nil {
+			if st := msg.modSt; st != nil && st.BackupPath != "" {
+				// 备份阶段也可能中断，目录存在不代表其中的文件和操作记录完整。
+				m.appendLog("info", "备份目录（请核对完整性）: "+st.BackupPath)
+			}
+			changed := msg.transComplete
 			if msg.transComplete {
 				m.appendLog("ok", "汉化包已更新，但后续补丁同步或清理未完成")
 			} else if st := msg.transSt; st != nil && st.Added+st.Updated > 0 {
+				changed = true
 				m.appendLog("warn", fmt.Sprintf("汉化已应用部分变更：新增 %d，更新 %d", st.Added, st.Updated))
 			}
 			if st := msg.modSt; st != nil && st.Added+st.Updated+st.Removed > 0 {
+				changed = true
 				m.appendLog("warn", fmt.Sprintf("Mod/Config 已应用部分变更：新增 %d，更新 %d，清理 %d", st.Added, st.Updated, st.Removed))
 			}
-			// 取消和清理错误可能同时发生，保留完整错误供日志页查看。
-			m.appendLog("err", "任务未完成: "+msg.err.Error())
-		} else if canceled {
-			m.appendLog("warn", "已取消当前任务")
+			m.appendLog("err", taskFailureMessage(msg.err))
+			if changed {
+				m.appendLog("warn", "不要启动游戏，请先重新同步或根据备份核对并恢复文件。按 l 查看详情")
+			}
 		} else {
+			// 取消可能晚于成功写入状态，按实际结果报告，不能把已完成的操作说成已取消。
+			if canceled && (msg.transSt != nil || msg.modSt != nil) {
+				m.appendLog("info", "收到取消请求时任务已完成，已写入的内容保留")
+			}
 			if st := msg.transSt; st != nil {
 				m.appendLog("ok", fmt.Sprintf("汉化包更新完成：新增 %d，更新 %d，未变 %d，过滤 %d", st.Added, st.Updated, st.Unchanged, st.Skipped))
 			}
 			if st := msg.modSt; st != nil {
 				m.appendLog("ok", fmt.Sprintf("Mod/Config 同步完成：新增 %d，更新 %d，未变 %d，清理 %d", st.Added, st.Updated, st.Unchanged, st.Removed))
+				if st.BackupPath != "" {
+					m.appendLog("info", "旧文件备份与手动恢复记录: "+st.BackupPath)
+				}
 			}
-		}
-		if st := msg.modSt; st != nil && st.BackupPath != "" {
-			m.appendLog("info", "旧文件备份与手动恢复记录: "+st.BackupPath)
 		}
 		if cmd := m.finishFlow(); cmd != nil {
 			return m, cmd
@@ -253,6 +264,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) forceRequired() bool {
 	return m.updateResult != nil && m.updateResult.Level == version.UpdateForce
+}
+
+func taskFailureMessage(err error) string {
+	var pathErr *os.PathError
+	var linkErr *os.LinkError
+	prefix := "任务未完成"
+	switch {
+	case errors.As(err, &pathErr), errors.As(err, &linkErr):
+		prefix += "，请关闭游戏，检查文件占用、写入权限及临时目录和实例所在盘的磁盘空间"
+	case errors.Is(err, context.Canceled):
+		prefix = "已取消后续操作，已执行的变更不会自动撤销"
+	case errors.Is(err, context.DeadlineExceeded):
+		prefix += "，请求超时，请检查网络和代理后重试"
+	}
+	// 取消与清理失败可能同时发生，保留完整错误链。
+	return prefix + "。" + err.Error()
+}
+
+func (m Model) hasDownloadPage() bool {
+	return m.updateResult != nil && !m.updateResult.Unpublished && m.updateResult.Manifest.ReleaseURL != ""
 }
 
 func (m *Model) restoreScreen() {
@@ -336,7 +367,7 @@ func (m Model) updateForceScreen(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "q", "esc":
 		return m.cancelFlow(true)
 	case "enter", "o":
-		if m.updateResult != nil {
+		if m.hasDownloadPage() {
 			return m, cmdOpenBrowser(m.updateResult.Manifest.ReleaseURL)
 		}
 	case "r":
@@ -354,7 +385,7 @@ func (m Model) updateModalScreen(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc", "enter", " ":
 		m.restoreScreen()
 	case "o":
-		if m.updateResult != nil {
+		if m.hasDownloadPage() {
 			return m, cmdOpenBrowser(m.updateResult.Manifest.ReleaseURL)
 		}
 	case "q":
@@ -841,17 +872,19 @@ func (m Model) startInstallTranslation() (tea.Model, tea.Cmd) {
 	}
 	cfg, pState, gameDir := m.cfg, m.proxyState, m.confirmedDir.CleanedPath
 	return m.launchTask("translation", "apply", "更新 GTNH 汉化包", func(ctx context.Context, report func(patcher.StageProgress)) (taskDoneMsg, error) {
-		st, err := installFreshTranslation(ctx, cfg, pState, gameDir, report)
+		check, err := freshTranslation(ctx, cfg.TranslationRepo, pState)
+		if err != nil {
+			return taskDoneMsg{}, err
+		}
+		st, err := patcher.InstallTranslation(ctx, pState, cfg.DownloadThreads, check, gameDir, cfg.ExcludeRootDocs, report)
 		return taskDoneMsg{transSt: &st, transComplete: err == nil}, err
 	})
 }
-func installFreshTranslation(ctx context.Context, cfg config.Config, pState proxy.State, gameDir string, report func(patcher.StageProgress)) (patcher.SyncStats, error) {
+func freshTranslation(ctx context.Context, repo string, pState proxy.State) (patcher.TranslationCheck, error) {
 	client := netclient.NewHTTPClient(pState, 20*time.Second)
-	check, err := patcher.CheckTranslation(ctx, client, cfg.TranslationRepo, gameDir)
-	if err != nil {
-		return patcher.SyncStats{}, err
-	}
-	return patcher.InstallTranslation(ctx, pState, cfg.DownloadThreads, check, gameDir, cfg.ExcludeRootDocs, report)
+	defer client.CloseIdleConnections()
+	// 安装时由持有实例句柄的任务读取本地状态，这里只选取远端附件。
+	return patcher.CheckTranslation(ctx, client, repo, "")
 }
 func (m Model) startSyncModPatch() (tea.Model, tea.Cmd) {
 	if !m.canStartTask() {
@@ -876,6 +909,7 @@ func (m Model) preparePatch(kind string) (tea.Model, tea.Cmd) {
 	cfg, pState, gameDir := m.cfg, m.proxyState, m.confirmedDir.CleanedPath
 	return m.launchTask(kind, "prepare", "准备 Mod/Config 补丁（尚未安装）", func(ctx context.Context, report func(patcher.StageProgress)) (taskDoneMsg, error) {
 		client := netclient.NewHTTPClient(pState, 20*time.Second)
+		defer client.CloseIdleConnections()
 		check, err := patcher.CheckModPatch(ctx, client, cfg.ModPatchRepo, gameDir)
 		if err != nil {
 			return taskDoneMsg{}, err
@@ -904,7 +938,11 @@ func (m Model) applyPrepared(deletePaths, ignorePaths []string) (tea.Model, tea.
 			return res, err
 		}
 		if kind == "all" {
-			st, tErr := installFreshTranslation(ctx, cfg, pState, prepared.GameDir, report)
+			check, tErr := freshTranslation(ctx, cfg.TranslationRepo, pState)
+			if tErr != nil {
+				return res, tErr
+			}
+			st, tErr := prepared.InstallTranslation(ctx, check, cfg.ExcludeRootDocs, report)
 			res.transSt = &st
 			res.transComplete = tErr == nil
 			if tErr != nil {
@@ -923,7 +961,7 @@ func (m Model) applyPrepared(deletePaths, ignorePaths []string) (tea.Model, tea.
 
 func (m Model) launchTask(kind, phase, title string, work func(context.Context, func(patcher.StageProgress)) (taskDoneMsg, error)) (tea.Model, tea.Cmd) {
 	ctx, cancel := context.WithCancel(context.Background())
-	progCh, doneCh := make(chan patcher.StageProgress, 16), make(chan taskDoneMsg, 1)
+	progCh, doneCh := make(chan patcher.StageProgress, 1), make(chan taskDoneMsg, 1)
 	m.taskGeneration++
 	generation := m.taskGeneration
 	m.busy = true
@@ -937,6 +975,11 @@ func (m Model) launchTask(kind, phase, title string, work func(context.Context, 
 	go func() {
 		defer cancel()
 		report := func(p patcher.StageProgress) {
+			// 界面绘制慢时保留最近的进度，不能让下载采样挤掉备份和验证阶段。
+			select {
+			case <-progCh:
+			default:
+			}
 			select {
 			case progCh <- p:
 			default:
@@ -987,7 +1030,9 @@ func (m Model) cmdCheckAppUpdate() tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		res, err := version.CheckRemote(ctx, netclient.NewHTTPClient(pState, 10*time.Second), repo, "main")
+		client := netclient.NewHTTPClient(pState, 10*time.Second)
+		defer client.CloseIdleConnections()
+		res, err := version.CheckRemote(ctx, client, repo, "main")
 		return appUpdateCheckMsg{generation: generation, result: res, err: err}
 	}
 }
@@ -1003,17 +1048,14 @@ func (m Model) cmdCheckRemotePatches() tea.Cmd {
 	pState, transRepo, modRepo, gameDir, generation := m.proxyState, m.cfg.TranslationRepo, m.cfg.ModPatchRepo, m.confirmedDir.CleanedPath, m.remoteGeneration
 	return func() tea.Msg {
 		client := netclient.NewHTTPClient(pState, 15*time.Second)
+		defer client.CloseIdleConnections()
 		transCtx, cancelTranslation := context.WithTimeout(context.Background(), 30*time.Second)
 		tCheck, tErr := patcher.CheckTranslation(transCtx, client, transRepo, gameDir)
 		cancelTranslation()
-		var tPtr *patcher.TranslationCheck
-		if tErr == nil {
-			tPtr = &tCheck
-		}
 		patchCtx, cancelPatch := context.WithTimeout(context.Background(), 30*time.Second)
 		mCheck, mErr := patcher.CheckModPatch(patchCtx, client, modRepo, gameDir)
 		cancelPatch()
-		return remotePatchCheckMsg{generation: generation, translation: tPtr, translationErr: tErr, modPatch: mCheck, modPatchErr: mErr}
+		return remotePatchCheckMsg{generation: generation, translation: &tCheck, translationErr: tErr, modPatch: mCheck, modPatchErr: mErr}
 	}
 }
 func cmdOpenBrowser(targetURL string) tea.Cmd {

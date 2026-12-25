@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"os"
 	"time"
@@ -21,6 +22,7 @@ type InstanceState struct {
 	TranslationAsset     string    `json:"translation_asset,omitempty"`
 	TranslationDigest    string    `json:"translation_digest,omitempty"`
 	TranslationUpdatedAt time.Time `json:"translation_updated_at,omitempty"`
+	TranslationPending   bool      `json:"translation_pending,omitempty"` // 已通过预检，尚未成功写完汉化
 
 	ModPatchRepo      string    `json:"mod_patch_repo,omitempty"`
 	ModPatchVersion   string    `json:"mod_patch_version,omitempty"`
@@ -38,7 +40,12 @@ func LoadState(gameDir string) (InstanceState, error) {
 		return st, err
 	}
 	defer root.root.Close()
-	if err = checkStateTarget(root); err != nil {
+	return root.loadState()
+}
+
+func (root *instanceRoot) loadState() (InstanceState, error) {
+	var st InstanceState
+	if err := checkStateTarget(root); err != nil {
 		return st, err
 	}
 	resolved, err := root.resolve(StateFileName)
@@ -52,6 +59,9 @@ func LoadState(gameDir string) (InstanceState, error) {
 		}
 		return st, err
 	}
+	if jsontext.Value(data).Kind() != '{' || !jsontext.Value(data).IsValid() {
+		return st, errors.New(".yagp-state.json 必须是有效的 UTF-8 JSON 对象，且字段不能重复")
+	}
 	if err := json.Unmarshal(data, &st); err != nil {
 		return InstanceState{}, err
 	}
@@ -61,17 +71,24 @@ func LoadState(gameDir string) (InstanceState, error) {
 // SaveState 先写入同目录临时文件，再重命名替换 .yagp-state.json。
 // 调用方负责串行写入同一实例；保存状态不回滚此前已应用的补丁文件。
 func SaveState(gameDir string, st InstanceState) error {
+	root, err := openInstanceRoot(gameDir)
+	if err != nil {
+		return err
+	}
+	defer root.root.Close()
+	return root.saveState(st)
+}
+
+func (root *instanceRoot) saveState(st InstanceState) error {
+	if err := root.checkInstance(); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
 
-	root, err := openInstanceRoot(gameDir)
-	if err != nil {
-		return err
-	}
-	defer root.root.Close()
 	if err = checkStateTarget(root); err != nil {
 		return err
 	}

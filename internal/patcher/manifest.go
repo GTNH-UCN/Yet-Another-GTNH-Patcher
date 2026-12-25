@@ -1,11 +1,14 @@
 package patcher
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"path"
+	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // validateManifest 在下载及清理前验证完整 v2 快照，至少包含一个 Mod 文件。
@@ -20,6 +23,9 @@ func validateManifest(manifest *PatchManifest) error {
 	mods := 0
 	for _, file := range manifest.Files {
 		if err := validatePortablePath(file.Path); err != nil {
+			return err
+		}
+		if err := rejectManagementPath(file.Path); err != nil {
 			return err
 		}
 		if !isPatchPayload(file.Path, false) {
@@ -49,10 +55,40 @@ func validateManifest(manifest *PatchManifest) error {
 		if err := validatePortablePath(dir); err != nil {
 			return err
 		}
+		if err := rejectManagementPath(dir); err != nil {
+			return err
+		}
 		if !isPatchPayload(dir, true) {
 			return fmt.Errorf("补丁目录不在允许范围: %s", dir)
 		}
 		entries = append(entries, archiveEntry{relPath: dir, isDir: true})
+	}
+	return validateArchivePaths(entries)
+}
+
+// 检查和应用使用相同的真实路径约束，包括由目录链接造成的隐式父目录冲突。
+func (r *instanceRoot) validateTargets(ctx context.Context, manifest *PatchManifest) error {
+	entries := make([]archiveEntry, 0, len(manifest.Files)+len(manifest.Directories))
+	add := func(name string, isDir bool) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		resolved, err := payloadTarget(r, name)
+		if err != nil {
+			return err
+		}
+		entries = append(entries, archiveEntry{relPath: filepath.ToSlash(resolved), isDir: isDir})
+		return nil
+	}
+	for _, f := range manifest.Files {
+		if err := add(f.Path, false); err != nil {
+			return err
+		}
+	}
+	for _, dir := range manifest.Directories {
+		if err := add(dir, true); err != nil {
+			return err
+		}
 	}
 	return validateArchivePaths(entries)
 }
@@ -67,9 +103,9 @@ func isWindowsPathSegment(segment string) bool {
 			return false
 		}
 	}
-	base := strings.ToUpper(strings.SplitN(segment, ".", 2)[0])
+	base := strings.ToUpper(strings.TrimRight(strings.SplitN(segment, ".", 2)[0], " "))
 	switch base {
-	case "CON", "PRN", "AUX", "NUL", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³":
+	case "CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³":
 		return false
 	}
 	if len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && base[3] >= '1' && base[3] <= '9' {
@@ -90,6 +126,9 @@ func isHexDigest(value string, bytes int) bool {
 var patchRoots = map[string]struct{}{"mods": {}, "config": {}, "scripts": {}, "resources": {}, "resourcepacks": {}, "shaderpacks": {}}
 
 func validatePortablePath(rel string) error {
+	if !utf8.ValidString(rel) {
+		return fmt.Errorf("文件路径不是有效的 UTF-8: %q", rel)
+	}
 	if err := validateRelPath(rel); err != nil {
 		return err
 	}
@@ -111,9 +150,6 @@ func isPatchPayload(rel string, isDir bool) bool {
 	}
 	if len(parts) == 1 {
 		return isDir
-	}
-	if strings.EqualFold(rel, IgnorePath) || strings.HasPrefix(strings.ToLower(rel), strings.ToLower(IgnorePath)+"/") {
-		return false
 	}
 	return true
 }

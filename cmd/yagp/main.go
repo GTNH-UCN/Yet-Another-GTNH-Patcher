@@ -108,8 +108,10 @@ func writeDoctorReport(out io.Writer, cfg config.Config, cfgPath string, pState 
 		val := gamedir.Validate(cfg.GameDir)
 		fmt.Fprintf(out, "目录校验: valid=%v | %s (%s)\n", val.Valid, val.CleanedPath, val.Summary)
 		if val.Valid {
-			if _, err := patcher.LoadState(val.CleanedPath); err != nil {
+			if st, err := patcher.LoadState(val.CleanedPath); err != nil {
 				fmt.Fprintf(out, "实例状态: 读取失败 (%v)\n", err)
+			} else if st.TranslationPending {
+				fmt.Fprintln(out, "实例状态: 上次汉化未完成，请先重新安装汉化，再启动游戏")
 			} else {
 				fmt.Fprintln(out, "实例状态: 可读取（尚无记录时按未安装处理）")
 			}

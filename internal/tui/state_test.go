@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/GTNH-UCN/Yet-Another-GTNH-Patcher/internal/config"
@@ -50,6 +51,105 @@ func TestInitialVersionCheckBlocksAllTaskEntries(t *testing.T) {
 	next, _ := m.Update(appUpdateCheckMsg{generation: m.updateGeneration, err: errors.New("offline")})
 	if next.(Model).initialUpdatePending {
 		t.Fatal("failed version check must preserve offline fail-open policy")
+	}
+}
+
+func TestLateCancelReportsActualCompletion(t *testing.T) {
+	m := readyTestModel(t)
+	m.busy = true
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(Model)
+	next, _ = m.Update(taskDoneMsg{generation: m.taskGeneration, taskKind: "modpatch", modSt: &patcher.SyncStats{Removed: 1, BackupPath: "备份目录"}})
+	logs := strings.Join(next.(Model).fullLogLines(), "")
+	if strings.Contains(logs, "已取消当前任务") || !strings.Contains(logs, "清理 1") || !strings.Contains(logs, "备份目录") {
+		t.Fatalf("完成后才收到的取消被当作未执行: %s", logs)
+	}
+}
+
+func TestIncompleteTranslationShowsRecoveryAction(t *testing.T) {
+	m := readyTestModel(t)
+	if err := patcher.SaveState(m.confirmedDir.CleanedPath, patcher.InstanceState{TranslationTag: "v1", TranslationPending: true}); err != nil {
+		t.Fatal(err)
+	}
+	// 令远端查询在请求前失败，仍应展示本地恢复提示，并在日志保留查询错误。
+	m.cfg.TranslationRepo, m.cfg.ModPatchRepo = "", ""
+	cmd := m.refreshRemote()
+	next, _ := m.Update(cmd())
+	m = next.(Model)
+	if m.transErr == "" || !strings.Contains(strings.Join(m.fullLogLines(), ""), m.transErr) {
+		t.Fatal("汉化查询错误未进入完整日志")
+	}
+	badge, hint := m.formatTranslationStatus()
+	if !strings.Contains(badge, "未完成") || !strings.Contains(hint, "按 2") {
+		t.Fatalf("缺少恢复说明: %q %q", badge, hint)
+	}
+}
+
+func TestBusyProgressKeepsLatestStage(t *testing.T) {
+	m := readyTestModel(t)
+	sent := make(chan struct{})
+	next, cmd := m.launchTask("modpatch", "apply", "进度测试", func(_ context.Context, report func(patcher.StageProgress)) (taskDoneMsg, error) {
+		defer close(sent)
+		for range 40 {
+			report(patcher.StageProgress{Stage: "download"})
+		}
+		report(patcher.StageProgress{Stage: "verify", Percent: 0.99})
+		return taskDoneMsg{}, nil
+	})
+	m = next.(Model)
+	<-sent
+	for m.busy {
+		next, cmd = m.Update(cmd())
+		m = next.(Model)
+	}
+	if m.curProgress.Stage != "verify" {
+		t.Fatalf("进度队列丢失最后阶段: %+v", m.curProgress)
+	}
+}
+
+func TestPartialFailureWarnsBeforeStartingGame(t *testing.T) {
+	m := readyTestModel(t)
+	m.busy = true
+	next, _ := m.Update(taskDoneMsg{generation: m.taskGeneration, taskKind: "all", transComplete: true, modSt: &patcher.SyncStats{Updated: 1, BackupPath: "备份目录"}, err: &os.PathError{Op: "write", Path: "临时文件", Err: syscall.ENOSPC}})
+	logs := strings.Join(next.(Model).fullLogLines(), "")
+	for _, want := range []string{"临时文件", "磁盘空间", "不要启动游戏", "备份目录"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("缺少 %s: %s", want, logs)
+		}
+	}
+}
+
+func TestUnverifiedUpdateNeverClaimsLatest(t *testing.T) {
+	for _, unpublished := range []bool{false, true} {
+		m := readyTestModel(t)
+		m.updateResult = &version.CheckResult{Level: version.UpdateNone, Unpublished: unpublished}
+		if !unpublished {
+			next, _ := m.Update(appUpdateCheckMsg{generation: m.updateGeneration, err: errors.New("offline")})
+			m = next.(Model)
+		}
+		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("u")})
+		m = next.(Model)
+		for _, size := range [][2]int{{100, 35}, {80, 20}, {45, 10}} {
+			m.width, m.height = size[0], size[1]
+			view := m.View()
+			if strings.Contains(view, "已是最新") || strings.Contains(view, "无需升级") || strings.Contains(view, "o 下载") || !strings.Contains(view, "未能确认") {
+				t.Errorf("检测失败或未发布时错误宣称已最新: %s", view)
+			}
+		}
+		if _, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("o")}); cmd != nil {
+			t.Error("下载地址为空仍尝试打开")
+		}
+	}
+}
+
+func TestFailedRecheckKeepsKnownForceRequirement(t *testing.T) {
+	m := readyTestModel(t)
+	next, _ := m.Update(appUpdateCheckMsg{generation: m.updateGeneration, result: version.CheckResult{Level: version.UpdateForce, Manifest: version.RemoteManifest{LatestVersion: "3.0.0", ForceVersion: "2.1.0", ReleaseURL: "https://example.test/new"}}})
+	m = next.(Model)
+	next, _ = m.Update(appUpdateCheckMsg{generation: m.updateGeneration, err: errors.New("offline")})
+	m = next.(Model)
+	if m.screen != ScreenForceUpdate || m.canStartTask() || !strings.Contains(m.View(), "检查失败") {
+		t.Fatalf("复查失败丢失已知兼容性要求: %s", m.View())
 	}
 }
 

@@ -48,7 +48,11 @@ func TestV2ValidationScopesAndCollisions(t *testing.T) {
 	if err := validateManifest(good.manifest); err != nil {
 		t.Fatal(err)
 	}
-	for _, rel := range []string{"mods/../bad.jar", "mods/a\\b.jar", "/mods/a.jar", "mods/.yagcignore", "mods/.YAGCIGNORE/x", "mods/NUL.jar", "mods/a.", "mods/a ", "saves/level.dat", "journeymap/map", "schematics/a"} {
+	for _, rel := range []string{
+		"mods/../bad.jar", "mods/a\\b.jar", "/mods/a.jar", "mods/.yagcignore", "mods/.YAGCIGNORE/x",
+		"mods/NUL.jar", "mods/NUL .jar", "mods/ConIn$", "mods/CONOUT$.jar", "mods/a.", "mods/a ",
+		"mods/\xff.jar", "saves/level.dat", "journeymap/map", "schematics/a",
+	} {
 		t.Run(rel, func(t *testing.T) {
 			m := v2Check(map[string]string{rel: "a"}, "").manifest
 			if err := validateManifest(m); err == nil {

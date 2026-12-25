@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"os"
@@ -80,6 +81,9 @@ func Load(path string) (Config, error) {
 	}
 
 	// 在 Default 基础上反序列化，保留缺省布尔值与默认仓库配置
+	if jsontext.Value(data).Kind() != '{' || !jsontext.Value(data).IsValid() {
+		return Config{}, errors.New("配置必须是有效的 UTF-8 JSON 对象，且字段不能重复")
+	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Default(), err
 	}
@@ -105,11 +109,20 @@ func (c *Config) Save(path string) error {
 	}
 	data = append(data, '\n')
 
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+	// 偏好中可能包含代理凭据，不能复用上次残留的文件或跟随其链接。
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".yagp-config-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, path)
+	_, writeErr := tmp.Write(data)
+	err = errors.Join(writeErr, tmp.Close())
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		return errors.Join(err, os.Remove(tmp.Name()))
+	}
+	return nil
 }
 
 // NormalizeRepository 校验并规整 GitHub 的 owner/repo 标识；allowEmpty 表示允许停用该来源。

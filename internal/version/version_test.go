@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -155,12 +154,10 @@ func TestValidateManifestRejectsOutOfOrder(t *testing.T) {
 }
 
 func TestFetchBytesHelper(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"latest_version":"0.2.0","prompt_version":"0.2.0","force_version":"0.1.0"}`))
-	}))
-	defer srv.Close()
-
-	body, code, err := fetchBytes(context.Background(), srv.Client(), srv.URL, "application/json")
+	client := &http.Client{Transport: updateRoundTripper(func(r *http.Request) (*http.Response, error) {
+		return updateResponse(200, updateManifestJSON(t)), nil
+	})}
+	body, code, err := fetchBytes(context.Background(), client, "https://example.test/version.json", "application/json")
 	if err != nil || code != 200 || len(body) == 0 {
 		t.Fatalf("fetchBytes failed: code=%d err=%v", code, err)
 	}

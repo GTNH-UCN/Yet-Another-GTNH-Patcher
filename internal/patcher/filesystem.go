@@ -18,9 +18,9 @@ import (
 
 // instanceRoot 将解析后的实例路径与受约束的文件操作绑定；内部链接允许，外部链接拒绝。
 type instanceRoot struct {
-	path     string
-	root     *os.Root
-	modPatch bool
+	path    string
+	root    *os.Root
+	aliases map[string]string // 受保护目录名 → 实例内的真实目录
 }
 
 func openInstanceRoot(gameDir string) (*instanceRoot, error) {
@@ -39,16 +39,92 @@ func openInstanceRoot(gameDir string) (*instanceRoot, error) {
 	return &instanceRoot{path: canonical, root: root}, nil
 }
 
+// 目录句柄仍可能指向已被移走的实例。重新按路径解析链接或保存状态前先核对身份。
+func (r *instanceRoot) checkInstance() error {
+	held, err := r.root.Stat(".")
+	if err != nil {
+		return err
+	}
+	current, err := os.Stat(r.path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(held, current) {
+		return fmt.Errorf("实例目录已被替换，请重新选择游戏目录: %s", r.path)
+	}
+	return nil
+}
+
+// 两个入口可能同时指向 shared 等普通目录，单看目标路径的第一段无法识别。
+// 每轮预检重新解析这些根链接，避免对每个资源重复打开目录句柄。
+func (r *instanceRoot) checkLayout() error {
+	if err := r.checkInstance(); err != nil {
+		return err
+	}
+	r.aliases = make(map[string]string)
+	for _, name := range []string{"saves", "journeymap", "schematics", "config", "scripts", "resources", "resourcepacks", "shaderpacks"} {
+		path := filepath.Join(r.path, name)
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		// Windows 的 Junction 可表现为 ModeIrregular。
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
+			continue
+		}
+		target, err := gamedir.ResolveExistingPath(path)
+		if err != nil {
+			return fmt.Errorf("无法确认目录链接 %s 的实际位置: %w", name, err)
+		}
+		// 实例外的存档不参与扫描；访问它的资源路径仍会被 ResolveTarget 拒绝。
+		if !strings.EqualFold(filepath.VolumeName(target), filepath.VolumeName(r.path)) {
+			continue
+		}
+		rel, err := filepath.Rel(r.path, target)
+		if err != nil {
+			return err
+		}
+		if filepath.IsLocal(rel) {
+			r.aliases[name] = instancePathKey(rel)
+		}
+	}
+	return nil
+}
+
+func protectedRoot(name string) bool {
+	return name == "saves" || name == "journeymap" || name == "schematics"
+}
+
+func (r *instanceRoot) checkLocation(rel, resolved string, removal bool) error {
+	top := strings.ToLower(strings.SplitN(filepath.ToSlash(resolved), "/", 2)[0])
+	if protectedRoot(top) {
+		return fmt.Errorf("拒绝修改存档、地图或蓝图: %s → %s", rel, resolved)
+	}
+	if _, payload := patchRoots[top]; removal && payload && top != "mods" {
+		return fmt.Errorf("拒绝通过目录链接清理其他资源目录: %s → %s", rel, resolved)
+	}
+	key := instancePathKey(resolved)
+	for name, prefix := range r.aliases {
+		if !removal && !protectedRoot(name) {
+			continue
+		}
+		if prefix == "." || key == prefix || strings.HasPrefix(key, prefix+string(filepath.Separator)) {
+			return fmt.Errorf("路径 %s 与 %s 目录共享目标，拒绝修改: %s", rel, name, resolved)
+		}
+	}
+	return nil
+}
+
 func (r *instanceRoot) resolve(rel string) (string, error) {
 	resolved, err := gamedir.ResolveTarget(r.path, filepath.FromSlash(rel), true)
 	if err != nil {
 		return "", err
 	}
-	if r.modPatch {
-		top := strings.ToLower(strings.SplitN(filepath.ToSlash(resolved), "/", 2)[0])
-		if top == "saves" || top == "journeymap" || top == "schematics" {
-			return "", fmt.Errorf("补丁目标 %s 的链接指向禁止修改的目录 %s", rel, top)
-		}
+	if err := r.checkLocation(rel, resolved, false); err != nil {
+		return "", err
 	}
 	return resolved, nil
 }
@@ -168,6 +244,9 @@ func (r *instanceRoot) writeStream(ctx context.Context, rel string, source io.Re
 	if err = ctx.Err(); err != nil {
 		return 0, err
 	}
+	if err = r.checkInstance(); err != nil {
+		return 0, err
+	}
 	if err = r.root.Rename(tempRel, resolved); err != nil {
 		return 0, fmt.Errorf("替换文件 %s 失败: %w", rel, err)
 	}
@@ -178,6 +257,9 @@ func (r *instanceRoot) writeStream(ctx context.Context, rel string, source io.Re
 }
 
 func (r *instanceRoot) remove(rel string) error {
+	if err := r.checkInstance(); err != nil {
+		return err
+	}
 	resolved, err := r.removalTarget(rel)
 	if err != nil {
 		return err
@@ -195,9 +277,8 @@ func (r *instanceRoot) removalTarget(rel string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	top := strings.ToLower(strings.SplitN(filepath.ToSlash(resolved), "/", 2)[0])
-	if _, payload := patchRoots[top]; payload && top != "mods" {
-		return "", fmt.Errorf("拒绝通过目录链接清理其他资源目录: %s → %s", rel, resolved)
+	if err := r.checkLocation(rel, resolved, true); err != nil {
+		return "", err
 	}
 	if err := rejectManagementPath(resolved); err != nil {
 		return "", err

@@ -15,6 +15,7 @@ import (
 
 // IgnorePath 是仅由本机维护的精确忽略列表，相对游戏实例根目录。
 const IgnorePath = "mods/.yagcignore"
+const maxIgnoreBytes = 1 << 20
 
 type fileIdentity struct {
 	info     os.FileInfo
@@ -35,7 +36,8 @@ func identify(ctx context.Context, root *instanceRoot, rel string) (fileIdentity
 	}
 	entry, err := root.root.Lstat(entryPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return fileIdentity{}, nil
+		// 目标尚不存在时也固定真实父目录，避免确认后链接改指另一位置。
+		return fileIdentity{resolved: resolved}, nil
 	}
 	if err != nil {
 		return fileIdentity{}, err
@@ -60,13 +62,16 @@ func identify(ctx context.Context, root *instanceRoot, rel string) (fileIdentity
 
 func sameIdentity(left, right fileIdentity) bool {
 	if left.info == nil || right.info == nil {
-		return left.info == nil && right.info == nil
+		return left.info == nil && right.info == nil && left.resolved == right.resolved
 	}
 	return os.SameFile(left.info, right.info) && left.info.Mode() == right.info.Mode() && left.digest == right.digest && left.resolved == right.resolved && left.link == right.link
 }
 
 // payloadTarget 防止实例内链接把补丁操作引到备份或本地管理文件。
 func payloadTarget(root *instanceRoot, rel string) (string, error) {
+	if protectedRoot(strings.ToLower(strings.SplitN(filepath.ToSlash(rel), "/", 2)[0])) {
+		return "", fmt.Errorf("拒绝修改存档、地图或蓝图: %s", rel)
+	}
 	if err := rejectManagementPath(rel); err != nil {
 		return "", err
 	}
@@ -217,7 +222,7 @@ func readIgnore(ctx context.Context, root *instanceRoot) ([]string, fileIdentity
 	if id.link != "" {
 		return nil, id, errors.New("忽略列表不能是符号链接")
 	}
-	if id.info.Size() > 1<<20 {
+	if id.info.Size() > maxIgnoreBytes {
 		return nil, id, errors.New("忽略列表超过 1 MiB")
 	}
 	data, err := root.root.ReadFile(id.resolved)
